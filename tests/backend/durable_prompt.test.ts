@@ -1,3 +1,4 @@
+import "./fixtures/isolated_home";
 import { expect, test } from "bun:test";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
@@ -152,7 +153,7 @@ test("tree memory is shared within the current tree only", async () => {
       snapshotRecursePrompt(
         world.instance.prompts,
         row,
-        world.instance.conversations.captureDigestInputs(),
+        world.instance.treeView.captureDigestInputs(),
         cwd,
         await world.instance.prompts.captureMemoryPrompt(row),
         { contextFiles: [], skills: [] },
@@ -208,7 +209,7 @@ test("tree memory is shared within the current tree only", async () => {
         )
         .at(-1)!;
       expect(preamble).toContain(
-        "plain English in replies, agent messages and PRs",
+        "agent messages and PRs in plain English sentences",
       );
       expect(preamble).toContain("Compaction does not end the task");
       const declarations = request.context.messages

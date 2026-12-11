@@ -1,7 +1,7 @@
 // Latest persisted assistant response owns the provider mismatch notice.
 import { html, render } from "lit";
 import { until } from "lit/directives/until.js";
-import { api } from "./api.js";
+import { call } from "./api.js";
 import { $ } from "./dom.js";
 import type { ModelResponse } from "./types.js";
 import { responseRow } from "./response-row.js";
@@ -17,13 +17,8 @@ let current: { id: string; response: ModelResponse } | undefined;
 
 /** Fetch the catalog once; settle on success or failure. */
 function loadNames(): Promise<void> {
-  loading ??= api("/api/models")
-    .then(async (result) =>
-      result.ok
-        ? ((await result.json()) as { models: { id: string; label: string }[] })
-            .models
-        : [],
-    )
+  loading ??= call("GET /api/models")
+    .then(async (result) => (result.ok ? (await result.json()).models : []))
     .catch(() => [])
     .then((models) => {
       names = new Map(models.map((model) => [model.id, model.label]));
@@ -33,15 +28,24 @@ function loadNames(): Promise<void> {
 
 /** "…" while the catalog loads, then the display name, else the raw id.
  * Spec: a label equal to the id is the server's fallback, not a name. */
-export function responseModelName(
-  id: string | undefined,
-  provider?: string,
-): string {
+function responseModelName(id: string | undefined, provider?: string): string {
   if (!id) return "unknown";
   if (!names) return "…";
   const scoped = `${provider}/${id}`;
   const label = names.get(scoped) ?? names.get(id);
   return label && label !== id && label !== scoped ? label : id;
+}
+
+export function responseSelectorName(selector: string) {
+  const slash = selector.indexOf("/");
+  const provider = slash < 0 ? undefined : selector.slice(0, slash);
+  const id = slash < 0 ? selector : selector.slice(slash + 1);
+  return names
+    ? responseModelName(id, provider)
+    : until(
+        loadNames().then(() => responseModelName(id, provider)),
+        "…",
+      );
 }
 
 function requestRow(response: ModelResponse) {
@@ -55,10 +59,8 @@ function requestRow(response: ModelResponse) {
     <span class=${row.modelChanged ? "model-response-warning" : ""}
       >${row.modelChanged ? "Model changed: " : ""}${row.model}</span
     >
-    ${row.effort
-      ? html`<span class=${row.effortChanged ? "model-response-warning" : ""}
-          >${row.effortChanged ? "Effort changed: " : ""}${row.effort}</span
-        >`
+    ${row.reasoningChanged
+      ? html`<span class="model-response-warning">Reasoning changed</span>`
       : ""}
     ${row.tokens
       ? html`<span class="model-response-tokens">${row.tokens}</span>`
@@ -113,6 +115,10 @@ chip?.addEventListener("click", () => {
   if (!current || !chip || !popover) return;
   document.cookie = `${COOKIE}=${encodeURIComponent(current.id)}; Path=/; SameSite=Lax`;
   paint();
+});
+
+popover?.addEventListener("toggle", () => {
+  if (!chip || !popover.matches(":popover-open")) return;
   const bounds = chip.getBoundingClientRect();
   popover.style.left = `${Math.max(8, Math.min(bounds.left, innerWidth - 308))}px`;
   popover.style.bottom = `${innerHeight - bounds.top + 6}px`;

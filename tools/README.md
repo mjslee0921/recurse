@@ -7,7 +7,7 @@ Help lists commands and essential workflow. Validation errors and this guide
 hold detailed restrictions; those details are not injected on every turn.
 
 **Agent tools:** [subagent.ts](subagent.ts) (create, message, wait, remove and
-revive agents, and read live or archived transcripts) · [worktree.ts](worktree.ts) (managed worktrees).
+revive agents, and read live or archived transcripts) · [worktree.ts](worktree.ts) (managed worktrees) · [hooks.ts](hooks.ts) (list an agent's hooks and run one once).
 
 Native Pi tools replace the publishing, environment, settings and Artifact CLIs:
 [publish](../src/extensions/core/environment/publish.ts) attaches files to the
@@ -15,7 +15,8 @@ calling conversation; [env](../src/extensions/core/environment/managed_tools.ts)
 changes its environment overrides. Both reuse the existing admission and
 validation modules in-process.
 [artifact](../src/extensions/core/environment/artifact.ts) creates, lists and
-renames Artifacts; its working paths are edited directly and Git commits publish.
+renames Artifacts and reads or replaces [saved app state](../src/artifacts/README.md#saved-app-state).
+Edit its working paths directly and commit to publish.
 All four native tools are callable directly or from codemode scripts and are excluded from
 read-only side conversations, whose prompt prefix stays identical to the parent.
 Mutations go through safety review; settings views do not.
@@ -24,7 +25,7 @@ reads and writes Config and theme files directly; it does not call Settings HTTP
 Settings (including MCP), provider sign-in and operator login/password HTTP
 routes are operator-only and reject even empty or malformed agent markers.
 
-The subagent and worktree CLIs send `x-recurse-bundled-tool` with their name on
+The subagent, worktree and hooks CLIs send `x-recurse-bundled-tool` with their name on
 loopback requests; the launcher supervisor sends `supervisor`. This opts into
 internal tool routes that may change in any release. Scripts should use the
 [API v1 contract](../src/web/api_v1/README.md) instead. The marker does not
@@ -32,11 +33,11 @@ replace authentication or grant access to operator-only routes.
 
 ## Human-readable agent communication
 
-The injected `subagent.ts` help explicitly tells both parent and child agents
+The injected subagent help explicitly tells both parent and child agents
 that humans read their task assignments and messages, and requires clear
 sentences and spaces between words and numbers. The shared prompt repeats that
 requirement beside automatic final-report delivery. Compressed memory notes are
-source material, not a message format. Before `create` or `send`, agents rewrite
+source material, not a message format. Before creating or messaging an agent, agents rewrite
 fragments and joined words or numbers into sentences, lead with the request or
 result, and separate long paths and hashes into a labelled list. The help
 includes a concrete before-and-after example. This is model guidance, not a
@@ -62,7 +63,23 @@ including tool arguments and results. It defaults to the calling agent;
 `--tree` includes descendants and `--all` searches all live agents.
 `--deleted` also includes retained deleted and cleared histories.
 `--role user|assistant|agent|tool|tool-result` and `--limit 1-100` narrow results.
-Hits print `path:line: snippet` plus agent/time/role. Read the path with the native
+`--conversation` selects user/assistant/agent roles instead of a single `--role`.
+`--since` (inclusive) and `--until` (exclusive) accept UTC dates or ISO timestamps
+ending `Z`. Repeat `--or TEXT` for up to eight literals (4096 characters total),
+searched in one ripgrep pass. Multi-agent searches cap each agent at five results,
+or half a smaller global limit rounded up; focused searches keep the full limit.
+Start optional pages with `--cursor start`, then repeat the same search/filters
+with the returned cursor. Pages use per-agent entry/role watermarks, not arrival
+order; appends are visible, but replaced transcripts or changed scope/filters
+require restarting. Cursors track at most 200 agents and 32 KiB; a byte-bound page
+with no new hits cannot advance, so narrow the query. Unpaged queries avoid cursor
+metadata reads, sorting and counts. Filtered/paged requests require the bundled
+response's `filters_applied` marker; older backends fail with update guidance
+instead of silently ignoring requested options. API v1 is unchanged.
+Hits print `path:line`, separate agent/role/time/offset metadata, then an excerpt
+with `[… clipped]` boundaries. The caller's current run is excluded; historical
+tools remain searchable. Incomplete coverage names agents and missing/stale
+transcripts; truncation names the hit or byte limit. Read the path with the native
 read tool, or use `read id@label --offset LINE --limit N` for remote hits.
 Direct connected remote targets use `id@label`; these are bundled-tool routes,
 not published API v1 endpoints. Argument parsing and command help live in
@@ -75,6 +92,10 @@ it to settle. Waiting spaces polls five seconds apart and stops at the timeout;
 early timer wakeups do not trigger extra requests. Remote status and idle need
 API v1 revision 3 or later.
 
+`move <id> --to <parent-id>` moves a local agent and its subtree under another
+agent. `move <id> --top-level` removes its parent instead. Exactly one destination
+is required; both forms preserve the agent’s worktree.
+
 `compact <cid|id@label>`
 
 ## Remote agents
@@ -83,8 +104,9 @@ API v1 revision 3 or later.
 agent using the connected remote's defaults. `interrupt`, `tail`, `wait` and
 `rm` accept that target through the home gateway; bare ids stay local. Remote
 creation cannot use local worktree or sibling options and has no automatic
-parent report. Offline calls fail without queuing. `send` keeps its relay behaviour, including
-send-only access through polling homes. The CLI waits up to 25 seconds per local
+parent report. Offline calls fail without queuing. Explicit effort is checked by
+the remote before queuing; a remote with only five levels rejects `--effort 6`.
+`send` keeps its relay behaviour, including send-only access through polling homes. The CLI waits up to 25 seconds per local
 outcome read, waking when the background send finishes rather than polling on a
 timer. Disconnecting a reader does not cancel delivery. `read id@label` reads a
 remote live or archived transcript through the authenticated
@@ -112,6 +134,9 @@ A **managed worktree** is a Git checkout under the instance's `worktrees/`,
 made by `worktree.ts enter` or `subagent.ts create --worktree`. Each has a marker,
 `.markers/<name>.json`, listing the agents that hold it. Make baseline checkouts
 with these tools or under your `$RECURSE_AGENT_TMPDIR`, which is removed with you.
+Git keeps each worktree's link in its source checkout, so both tools refuse
+Recurse's install checkout (`$RECURSE_SRC`) and worktrees made from it: updates
+replace it. Create worktrees from `$CHAT_DATA_DIR/repo` or a worktree made from it.
 
 Creation never waits for cleanup. Creating a worktree and `subagent rm` each
 launch `worktree.ts sweep` as a detached process; a kernel lock allows one
@@ -127,7 +152,7 @@ its holders. A failed, malformed or incomplete list retires nothing. Claims newe
 than the list stay protected, and a creating CLI's process ID protects its
 checkout while that process lives.
 
-Creating an agent in, or `chdir` into, an existing managed checkout claims it
+Creating an agent in, or chdir into, an existing managed checkout claims it
 first, under a short kernel lock shared with retirement: if retirement wins, the
 admission is refused. The server makes claims through a subprocess
 ([src/agents/worktree_hold.ts](../src/agents/worktree_hold.ts)) and never imports `worktree.ts`.

@@ -1,17 +1,76 @@
-// Image-local zoom for the Files gallery. The frame, including box marks,
-// transforms as one unit, so normalized comment coordinates remain unchanged.
-// Drag pans when zoomed; touch and pen hold before drawing a box, while
-// mouse comments require the platform modifier. Wheel and pinch zoom.
+// Shared image gestures transform the frame and comment marks together.
+// Modifier-wheel zooms about the pointer; plain wheel pans when zoomed,
+// zooms vertically at fit, and navigates horizontally at fit.
+// Touch gestures are unchanged.
 export function imageCommentHint(pointer?: string): string {
   if (pointer ? pointer !== "mouse" : matchMedia("(pointer: coarse)").matches)
     return "Hold to comment";
   return `${/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl"}-drag to comment`;
 }
 
+function wheelPixels(event: WheelEvent, viewport: HTMLElement) {
+  const unit = event.deltaMode === 1 ? 16 : 1;
+  return {
+    x: event.deltaX * (event.deltaMode === 2 ? viewport.clientWidth : unit),
+    y: event.deltaY * (event.deltaMode === 2 ? viewport.clientHeight : unit),
+  };
+}
+
+let wheelDistance = 0;
+let wheelNavigated = false;
+let wheelIdle: ReturnType<typeof setTimeout> | undefined;
+
+/** Share the wheel stream's latch across image replacements and file tabs. */
+export function installImageWheelNavigation(
+  gallery: HTMLElement,
+  step: (delta: -1 | 1) => void,
+): void {
+  gallery.addEventListener(
+    "wheel",
+    (event) => {
+      clearTimeout(wheelIdle);
+      wheelIdle = setTimeout(() => {
+        wheelDistance = 0;
+        wheelNavigated = false;
+      }, 250);
+      const viewport = (event.target as Element).closest<HTMLElement>(
+        ".image-zoom-viewport",
+      );
+      if (!viewport) return;
+      const { x, y } = wheelPixels(event, viewport);
+      if (
+        wheelNavigated ||
+        viewport.dataset.zoomed === "true" ||
+        event.ctrlKey ||
+        event.metaKey ||
+        Math.abs(x) <= Math.abs(y)
+      )
+        return;
+      wheelDistance += x;
+      if (Math.abs(wheelDistance) < 60) return;
+      wheelNavigated = true;
+      step(wheelDistance > 0 ? 1 : -1);
+    },
+    { passive: true },
+  );
+}
+
 export function installImageZoom(image: HTMLImageElement): void {
   const frame = image.closest<HTMLElement>(".files-image-frame");
-  const viewport = frame?.parentElement;
-  if (!frame || !viewport || viewport.dataset.imageZoom) return;
+  if (frame) installFrameZoom(frame);
+}
+
+export function installFrameZoom(
+  frame: HTMLElement,
+  controls?: {
+    zoomIn: HTMLButtonElement;
+    zoomOut: HTMLButtonElement;
+    fit: HTMLButtonElement;
+    maxScale: () => number;
+  },
+): void {
+  const viewport = frame.parentElement;
+  if (!viewport || viewport.dataset.imageZoom) return;
   viewport.dataset.imageZoom = "1";
   const updateHint = (event: PointerEvent) => {
     const pane = viewport.closest<HTMLElement>(".image-popout-body");
@@ -30,12 +89,13 @@ export function installImageZoom(image: HTMLImageElement): void {
   let moved = false;
   let pinched = false;
   let lastPointerTouch = false;
-  const reset = document.createElement("button");
-  reset.type = "button";
-  reset.className = "btn sm image-zoom-reset";
-  reset.textContent = "Fit image";
-  reset.hidden = true;
-  viewport.append(reset);
+  const reset = controls?.fit ?? document.createElement("button");
+  if (!controls) {
+    reset.type = "button";
+    reset.className = "btn sm image-zoom-reset";
+    reset.textContent = "Fit image";
+    viewport.append(reset);
+  }
   const paint = () => {
     const limitX = (frame.offsetWidth * (scale - 1)) / 2;
     const limitY = (frame.offsetHeight * (scale - 1)) / 2;
@@ -43,10 +103,10 @@ export function installImageZoom(image: HTMLImageElement): void {
     y = Math.max(-limitY, Math.min(limitY, y));
     frame.style.transform = `translate(${x}px, ${y}px) scale(${scale})`;
     viewport.dataset.zoomed = String(scale > 1);
-    reset.hidden = scale === 1;
+    if (!controls) reset.hidden = scale === 1;
   };
   const zoom = (next: number, cx: number, cy: number) => {
-    next = Math.max(1, Math.min(8, next));
+    next = Math.max(1, Math.min(controls?.maxScale() ?? 8, next));
     const rect = viewport.getBoundingClientRect();
     const px = cx - rect.left - rect.width / 2;
     const bottom = parseFloat(getComputedStyle(viewport).paddingBottom) || 0;
@@ -61,15 +121,54 @@ export function installImageZoom(image: HTMLImageElement): void {
     x = y = 0;
     paint();
   };
+  if (controls) {
+    const stepZoom = (factor: number) => {
+      const rect = viewport.getBoundingClientRect();
+      zoom(
+        scale * factor,
+        rect.left + rect.width / 2,
+        rect.top + rect.height / 2,
+      );
+    };
+    controls.zoomIn.onclick = () => stepZoom(2);
+    controls.zoomOut.onclick = () => stepZoom(0.5);
+    viewport.addEventListener("keydown", (event) => {
+      if (
+        scale === 1 ||
+        event.altKey ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.shiftKey
+      )
+        return;
+      const step = 40;
+      if (event.key === "ArrowLeft") x += step;
+      else if (event.key === "ArrowRight") x -= step;
+      else if (event.key === "ArrowUp") y += step;
+      else if (event.key === "ArrowDown") y -= step;
+      else return;
+      event.preventDefault();
+      paint();
+    });
+  }
   viewport.addEventListener(
     "wheel",
     (event) => {
       event.preventDefault();
-      zoom(
-        scale * Math.exp(-event.deltaY * 0.01),
-        event.clientX,
-        event.clientY,
-      );
+      const delta = wheelPixels(event, viewport);
+      if (event.ctrlKey || event.metaKey || scale === 1) {
+        if (
+          !event.ctrlKey &&
+          !event.metaKey &&
+          Math.abs(delta.x) > Math.abs(delta.y)
+        )
+          return;
+        zoom(scale * Math.exp(-delta.y * 0.01), event.clientX, event.clientY);
+      } else {
+        x -= delta.x;
+        y -= delta.y;
+        paint();
+      }
     },
     { passive: false },
   );
@@ -135,7 +234,9 @@ export function installImageZoom(image: HTMLImageElement): void {
       !pinched &&
       !frame.hasPointerCapture(event.pointerId)
     ) {
-      const now = performance.now();
+      // Invariant: Taps are timed by when they happened, so a busy page
+      // still sees a quick double tap as one.
+      const now = event.timeStamp;
       if (
         now - tap.time < 300 &&
         Math.hypot(event.clientX - tap.x, event.clientY - tap.y) < 24

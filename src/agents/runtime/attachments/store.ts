@@ -18,6 +18,7 @@ import {
   AttachmentError,
   CALL_ID_REGEX,
   displayName,
+  livePublication,
   FILE_ID_REGEX,
   ID_REGEX,
   INLINE_RASTER_TYPES,
@@ -38,6 +39,10 @@ const same = (a: Stats, b: Stats): boolean =>
 const hex64 = /^[0-9a-f]{64}$/;
 export const manifestName = (id: string): string => `${id}.json`;
 export const blobName = (id: string): string => `${id}.blob`;
+/** Suffix of an upload being streamed in without the collection lock. */
+export const STAGED_UPLOAD_SUFFIX = "part";
+/** Untouched this long, a staged upload is debris (idle sockets close sooner). */
+const STAGED_UPLOAD_STALE_MS = 60 * 60 * 1000;
 
 /** Write the complete buffer, refusing a short write. */
 export async function writeAll(
@@ -143,7 +148,7 @@ export async function readManifest(
   }
 }
 
-export function manifestFieldsValid(
+function manifestFieldsValid(
   value: unknown,
   id: string,
   owner: string,
@@ -161,14 +166,15 @@ export function manifestFieldsValid(
     (v.version === VERSION || v.version === true) &&
     v.id === id &&
     v.owner === owner &&
-    v.blob === blobName(id) &&
     safeName === v.name &&
-    ((typeof v.size === "number" && Number.isInteger(v.size)) ||
-      typeof v.size === "boolean") &&
-    Number(v.size) > 0 &&
-    Number(v.size) <= MAX_FILE_BYTES &&
-    typeof v.sha256 === "string" &&
-    hex64.test(v.sha256) &&
+    (livePublication(v) ||
+      (v.blob === blobName(id) &&
+        ((typeof v.size === "number" && Number.isInteger(v.size)) ||
+          typeof v.size === "boolean") &&
+        Number(v.size) > 0 &&
+        Number(v.size) <= MAX_FILE_BYTES &&
+        typeof v.sha256 === "string" &&
+        hex64.test(v.sha256))) &&
     typeof v.media_type === "string" &&
     MEDIA_TYPE_REGEX.test(v.media_type) &&
     (v.inline_media_type == null ||
@@ -184,7 +190,7 @@ export function manifestFieldsValid(
   );
 }
 
-export function validBinding(value: Manifest): boolean {
+function validBinding(value: Manifest): boolean {
   if (
     (Object.hasOwn(value, "source") ? value.source : SOURCE_PUBLICATION) ===
     SOURCE_UPLOAD
@@ -243,10 +249,15 @@ export async function cleanupDebris(
     let remove = name.startsWith(".") && name.endsWith(".tmp");
     if (name.endsWith(".blob") && FILE_ID_REGEX.test(name.slice(0, -5)))
       remove ||= !manifests.has(name.slice(0, -5));
-    if (remove) {
+    const staged =
+      name.startsWith(".") && name.endsWith(`.${STAGED_UPLOAD_SUFFIX}`);
+    if (remove || staged) {
       try {
         const info = await lstatAt(ownerFd.fd, name);
-        if (info.isFile() || info.isSymbolicLink())
+        if (
+          (info.isFile() || info.isSymbolicLink()) &&
+          (remove || Date.now() - info.mtimeMs > STAGED_UPLOAD_STALE_MS)
+        )
           await unlinkAt(ownerFd.fd, name);
       } catch {}
     }

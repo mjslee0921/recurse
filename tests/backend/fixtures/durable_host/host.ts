@@ -14,17 +14,8 @@ import {
 } from "@earendil-works/pi-ai";
 import { createProvider } from "@earendil-works/pi-ai/models";
 import { createFauxCore } from "@earendil-works/pi-ai/providers/faux";
-import { DurableHost } from "../../../../src/agents/durable/host.ts";
-import { ProcessLifecycle } from "../../../../src/process_lifecycle.ts";
+import { DurableHost } from "../../../../src/agents/durable/host";
 import type { LogSink } from "../../../../src/observability/runtime_logging.ts";
-
-/** Stops shell groups the way the server does (verified TERM, then KILL). */
-export const lifecycle = new ProcessLifecycle({
-  registry: {} as never,
-  shellStateDir: "/nonexistent",
-  termGraceMs: 500,
-  killGraceMs: 500,
-});
 
 /** Test host deps without a conversation store or Settings. */
 export function testDeps(
@@ -59,16 +50,6 @@ export function testDeps(
       contextFiles: [],
       skills: [],
     }),
-    stopGroup: (group: Parameters<ProcessLifecycle["stopGroup"]>[0]) =>
-      lifecycle.stopGroup(group),
-    ownProcess: async (
-      proc: Parameters<ProcessLifecycle["registerProcess"]>[0],
-      cid: string | null,
-      kind = "mcp",
-    ) => void (await lifecycle.registerProcess(proc, kind, cid)),
-    releaseProcess: async (
-      proc: Parameters<ProcessLifecycle["cleanupProcessObject"]>[0],
-    ) => (await lifecycle.cleanupProcessObject(proc)) !== false,
     log: () => undefined,
   };
 }
@@ -81,7 +62,7 @@ function reviewerFaux() {
     auth: {
       apiKey: {
         name: "Test",
-        resolve: async () => ({ auth: { apiKey: "k" } }),
+        resolve: async () => ({ auth: { apiKey: "401:fauxTestValue" } }),
       },
     },
     models: core.models,
@@ -255,15 +236,21 @@ export async function switchoverWorld(sink: LogSink = { write: () => {} }) {
   models.setProvider(faux.provider);
   const load = (cid: string) =>
     instance.conversations.load(cid, { withPending: false });
-  const host = new DurableHost({
-    ...testDeps(data, load, () =>
-      instance.conversations.allConvs().map((c) => String(c.id)),
-    ),
-    settings: (conv) => [String(conv.model), "off"],
-    models,
-    customProviders: () => instance.config.customModelProviders(),
-    customProviderEnvValue: () => "test-key",
-  });
+  const hosts: DurableHost[] = [];
+  const hostOver = (load: (cid: string) => Record<string, unknown> | null) => {
+    const opened = new DurableHost({
+      ...testDeps(data, load, () =>
+        instance.conversations.allConvs().map((c) => String(c.id)),
+      ),
+      settings: (conv) => [String(conv.model), "off"],
+      models,
+      customProviders: () => instance.config.models.customModelProviders(),
+      customProviderEnvValue: () => "test-key",
+    });
+    hosts.push(opened);
+    return opened;
+  };
+  const host = hostOver(load);
   const events: string[] = [];
   let now = 1000;
   const move = new PiSwitchover({
@@ -322,6 +309,8 @@ export async function switchoverWorld(sink: LogSink = { write: () => {} }) {
     root,
     instance,
     host,
+    /** A host whose records come from `load` alone. */
+    hostOver,
     faux,
     move,
     load,
@@ -347,7 +336,7 @@ export async function switchoverWorld(sink: LogSink = { write: () => {} }) {
       now += 1000;
     },
     close: async () => {
-      await host.close();
+      for (const opened of hosts) await opened.close();
       await instance.shutdown();
       server.stop(true);
       await rm(root, { recursive: true, force: true });

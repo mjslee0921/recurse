@@ -2,16 +2,16 @@
 // Commit before replying; an optional question is the first operator message.
 // Keep at most MAX_SIDES, deleting oldest even if running; refuse during clear.
 // Promotion to a subagent only starts its durable job (202) or says why not.
-import { jsonDictBody } from "./login";
+import { jsonDictBody } from "./request";
 import { agentMarked } from "./request_auth";
-import { HttpError, jsonResponse, type Router } from "./router";
+import { HttpError, jsonResponse, sendReply, type Router } from "./router";
 
 type Rec = Record<string, unknown>;
 
-export const MAX_SIDES = 20;
-export const SIDE_QUESTION_MAX_CHARS = 20_000;
+const MAX_SIDES = 20;
+const SIDE_QUESTION_MAX_CHARS = 20_000;
 
-export interface SideRoutesDeps {
+interface SideRoutesDeps {
   requireActionReady(): void;
   load(cid: string): Rec | null;
   all(): Rec[];
@@ -29,7 +29,7 @@ export interface SideRoutesDeps {
 }
 
 export function registerSideRoutes(router: Router, deps: SideRoutesDeps) {
-  router.post("/api/conversations/{cid}/side", async (ex) => {
+  router.api("POST /api/conversations/{cid}/side", async (ex) => {
     const body = await jsonDictBody(ex);
     deps.requireActionReady();
     const parent = ex.params.cid!;
@@ -63,7 +63,7 @@ export function registerSideRoutes(router: Router, deps: SideRoutesDeps) {
     try {
       await deps.fork(cid);
     } catch (error) {
-      void deps.reap(cid).catch(() => undefined);
+      await deps.reap(cid).catch(() => undefined);
       throw new HttpError(
         409,
         error instanceof Error ? error.message : "the fork failed",
@@ -75,7 +75,7 @@ export function registerSideRoutes(router: Router, deps: SideRoutesDeps) {
       .sort((a, b) => Number(a.created ?? 0) - Number(b.created ?? 0));
     for (const old of sides.slice(0, Math.max(0, sides.length - MAX_SIDES)))
       if (old.id !== cid)
-        void deps.reap(String(old.id)).catch((error: unknown) =>
+        await deps.reap(String(old.id)).catch((error: unknown) =>
           deps.log("side_conversation_cap_reap_failed", {
             cid: old.id,
             error: String(error),
@@ -83,10 +83,12 @@ export function registerSideRoutes(router: Router, deps: SideRoutesDeps) {
         );
     const text = question.trim();
     const message = text ? await deps.deliver(cid, text) : null;
-    return jsonResponse({ id: cid, message_id: message }, 201);
+    return sendReply(ex, { id: cid, message_id: message }, (data) =>
+      jsonResponse(data, 201),
+    );
   });
 
-  router.post("/api/conversations/{cid}/promote", async (ex) => {
+  router.api("POST /api/conversations/{cid}/promote", async (ex) => {
     // Invariant: Only the operator grants a side conversation full tools.
     if (agentMarked(ex))
       throw new HttpError(
@@ -108,6 +110,8 @@ export function registerSideRoutes(router: Router, deps: SideRoutesDeps) {
       throw new HttpError(409, "this conversation cannot be promoted");
     const refused = await deps.promote(cid);
     if (refused !== null) throw new HttpError(409, refused);
-    return jsonResponse({ id: cid, promoting: true }, 202);
+    return sendReply(ex, { id: cid, promoting: true }, (data) =>
+      jsonResponse(data, 202),
+    );
   });
 }

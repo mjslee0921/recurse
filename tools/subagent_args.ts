@@ -1,8 +1,14 @@
 // Argument parsing and per-command help for the subagent CLI.
+import {
+  EFFORT_LEVEL_RANGE,
+  EFFORT_LEVELS,
+  isEffortLevel,
+} from "../src/shared/effort_levels";
+
 const SUBCOMMAND_HELP: Record<string, string> = {
-  create: `usage: subagent.py create [-h] --title TITLE [--effort 1-5] [--sibling] [--taken-over]
-                          [--worktree name [--worktree-source path] [--commit ref]]
-                          prompt
+  create: `usage: subagent.ts create [-h] --title TITLE [--effort ${EFFORT_LEVEL_RANGE}] [--sibling] [--taken-over]
+                          [--environment LABEL] [--worktree name [--worktree-source path] [--commit ref]]
+                          [--permissions NAME | --permissions-json SET] prompt
 
 Spawn a child or sibling in your current directory, or a remote top-level agent.
 
@@ -13,7 +19,7 @@ options:
   -h, --help       show this help message and exit
   --title TITLE    short kebab-case sidebar label (e.g. sidebar-design);
                    detail goes in the task prompt
-  --effort 1-5     effort level 1-5 (local defaults to yours; remote uses its own)
+  --effort ${EFFORT_LEVEL_RANGE}     effort level ${EFFORT_LEVEL_RANGE} (local defaults to yours; remote uses its own)
   --remote LABEL   create on a connected backend using its defaults; returns
                    cid@label, without a parent report; offline calls queue nothing.
                    Requires a backend key; reconnect open-mode remotes with authentication
@@ -21,6 +27,10 @@ options:
                    another top-level agent
   --taken-over     create already taken over: the operator controls it; its replies
                    are not reported to you. Cannot combine with --remote
+  --environment LABEL
+                   run the child's tools in this environment (default: your
+                   current one); see Settings → Environments. Cannot combine
+                   with --remote
   --worktree name  give the child a fresh managed worktree (held by the child)
                    instead of sharing your directory; source defaults to your cwd
   --worktree-source path
@@ -30,8 +40,16 @@ options:
   --commit ref     starting commit (default HEAD; requires --worktree); remote-
                    tracking branches are fetched first, and fetch or resolution
                    failures abort creation without falling back to HEAD
+  --permissions NAME
+                   a named permission set; the child gets the stricter of it
+                   and yours, field by field, and you see what was dropped
+  --permissions-json SET
+                   an unnamed set, narrowed the same way, as JSON with optional
+                   fields: "tools": [names, groups files/shell/settings/artifact/
+                   publish, or "mcp:<server>"], "messages": "family"|"tree"|"all",
+                   "subagents": "none" or {"maxEffort": 1-6, "remote": bool}
 `,
-  send: `usage: subagent.py send [-h] [--interrupt] cid message
+  send: `usage: subagent.ts send [-h] [--interrupt] cid message
 
 positional arguments:
   cid          the subagent's local id, or id@label via a connected or polling home;
@@ -45,7 +63,7 @@ options:
                (default: queue until the current turn finishes)
 `,
   compact: `compact <cid|id@label>\n`,
-  interrupt: `usage: subagent.py interrupt [-h] cid
+  interrupt: `usage: subagent.ts interrupt [-h] cid
 
 positional arguments:
   cid         the local id or cid@label on a connected backend
@@ -60,30 +78,43 @@ Read a connected remote's live or archived plain-text transcript without waking 
 Requires a backend key. For local history, use the native read tool on transcript.txt.
 `,
   search: `usage: subagent search <query> [target] [--tree | --all] [--deleted]
-                       [--role user|assistant|agent|tool|tool-result] [--limit N]
+                       [--conversation | --role ROLE] [--limit N]
+                       [--since DATE] [--until DATE] [--or TEXT] [--cursor TOKEN]
 
 Find literal, case-insensitive text in full transcripts, including tool arguments
 and results. Without a target, search your own conversation.
 Targets accept local ids, names, unique suffixes, archive ids and id@label.
 --tree includes descendants; --all searches all live agents; --deleted also
 includes retained deleted agents. --role filters entries; --limit is 1-100
-(default 20). Hits print path:line: snippet with agent/time/role.
-Read local matches with the native read tool; use read id@label for remotes.
+(default 20). Your current turn is excluded; historical tool evidence remains.
+Hits print path:line, separate agent/role/time/offset metadata, then an excerpt.
+For history, scope first, filter --role user or assistant, and vary wording.
+Read around a local hit's offset with the native read tool; use read id@label
+--offset LINE --limit N for remotes.
+--conversation excludes tool calls/results; --role selects one role instead.
+--since is inclusive, --until exclusive: UTC dates or ISO timestamps ending Z.
+Repeat --or TEXT for up to eight literals total (4096 characters combined).
+Multi-agent scopes return at most five hits per agent (or half a small limit).
+Start pagination with --cursor start, then repeat the same filters and target
+with the returned cursor. Pages avoid repeats without sorting all matches;
+changed scopes or replaced transcripts require restarting. Cursors track up to
+200 agents. Without --cursor, no pagination metadata is read.
+
 `,
-  status: `usage: subagent.py status [-h] [--subtree] [--json] [cid ...]
+  status: `usage: subagent.ts status [-h] [--subtree] [--json] [cid ...]
 
 Show local or connected remote agent status (cid@label). Without ids, list local
 agents. --subtree requires ids and includes each id's descendants. --json prints
 one v1 response per line. Remote reads require a key and API v1 revision 3 or newer.
 `,
-  idle: `usage: subagent.py idle [-h] [--wait S] [cid]
+  idle: `usage: subagent.ts idle [-h] [--wait S] [cid]
 
 Check this local or connected remote agent (cid@label) and its descendants
 (default: the calling agent). Exit 0 if idle; otherwise print each busy id and reason and exit 1.
 --wait polls until idle or S seconds have elapsed (1-86400). Remote reads
 require a key and API v1 revision 3 or newer.
 `,
-  tail: `usage: subagent.py tail [-h] cid
+  tail: `usage: subagent.ts tail [-h] cid
 
 positional arguments:
   cid         the local id or cid@label on a connected backend
@@ -91,7 +122,7 @@ positional arguments:
 options:
   -h, --help  show this help message and exit
 `,
-  wait: `usage: subagent.py wait [-h] [--timeout S] cid [cid ...]
+  wait: `usage: subagent.ts wait [-h] [--timeout S] cid [cid ...]
 
 positional arguments:
   cid          local id(s) or cid@label on connected backends
@@ -100,7 +131,7 @@ options:
   -h, --help   show this help message and exit
   --timeout S  give up after S seconds (1-86400)
 `,
-  move: `usage: subagent.py move [-h] --to new-parent-cid cid
+  move: `usage: subagent.ts move [-h] (--to new-parent-cid | --top-level) cid
 
 positional arguments:
   cid                  the subagent to move
@@ -108,8 +139,9 @@ positional arguments:
 options:
   -h, --help           show this help message and exit
   --to new-parent-cid  the new parent agent's id
+  --top-level          make the agent top-level, with no parent
 `,
-  tag: `usage: subagent.py tag [-h] [--add tags] [--remove tags] cid
+  tag: `usage: subagent.ts tag [-h] [--add tags] [--remove tags] cid
 
 Add or remove sidebar tags on a local conversation.
 
@@ -124,7 +156,7 @@ options:
 
 The operator's tags (archived, snoozed, pinned) are refused.
 `,
-  rm: `usage: subagent.py rm [-h] cid [cid ...]
+  rm: `usage: subagent.ts rm [-h] cid [cid ...]
 
 positional arguments:
   cid         local id(s) or cid@label on connected backends
@@ -132,7 +164,7 @@ positional arguments:
 options:
   -h, --help  show this help message and exit
 `,
-  revive: `usage: subagent.py revive [-h] [--top-level] [--parent cid] [--from PATH | target]
+  revive: `usage: subagent.ts revive [-h] [--top-level] [--parent cid] [--from PATH | target]
 
 Restore an archived (reaped or cleared) agent with its full history. It
 starts no turn until it gets a message.
@@ -151,24 +183,23 @@ options:
 };
 
 const USAGE: Record<string, string> = {
-  root: "usage: subagent.py [-h] {create,send,compact,interrupt,read,search,status,idle,tail,wait,move,tag,rm,revive} ...",
-  status: "usage: subagent.py status [-h] [--subtree] [--json] [cid ...]",
-  idle: "usage: subagent.py idle [-h] [--wait S] [cid]",
-  create:
-    "usage: subagent.py create [-h] --title TITLE [--effort 1-5] [--sibling] [--taken-over]\n                          [--worktree name [--worktree-source path] [--commit ref]]\n                          prompt",
-  send: "usage: subagent.py send [-h] [--interrupt] cid message",
+  root: "usage: subagent.ts [-h] {create,send,compact,interrupt,read,search,status,idle,tail,wait,move,tag,rm,revive} ...",
+  status: "usage: subagent.ts status [-h] [--subtree] [--json] [cid ...]",
+  idle: "usage: subagent.ts idle [-h] [--wait S] [cid]",
+  create: `usage: subagent.ts create [-h] --title TITLE [--effort ${EFFORT_LEVEL_RANGE}] [--sibling] [--taken-over]\n                          [--environment LABEL] [--worktree name [--worktree-source path] [--commit ref]]\n                          prompt`,
+  send: "usage: subagent.ts send [-h] [--interrupt] cid message",
   compact: "usage: subagent compact <cid|id@label>",
-  interrupt: "usage: subagent.py interrupt [-h] cid",
+  interrupt: "usage: subagent.ts interrupt [-h] cid",
   read: "usage: subagent read <id@label> [--offset N] [--limit N]",
   search:
-    "usage: subagent search <query> [target] [--tree | --all] [--deleted] [--role user|assistant|agent|tool|tool-result] [--limit N]",
-  tail: "usage: subagent.py tail [-h] cid",
-  wait: "usage: subagent.py wait [-h] [--timeout S] cid [cid ...]",
-  move: "usage: subagent.py move [-h] --to new-parent-cid cid",
-  tag: "usage: subagent.py tag [-h] [--add tags] [--remove tags] cid",
-  rm: "usage: subagent.py rm [-h] cid [cid ...]",
+    "usage: subagent search <query> [target] [--tree | --all] [--deleted] [--conversation | --role ROLE] [--limit N] [--since DATE] [--until DATE] [--or TEXT] [--cursor TOKEN]",
+  tail: "usage: subagent.ts tail [-h] cid",
+  wait: "usage: subagent.ts wait [-h] [--timeout S] cid [cid ...]",
+  move: "usage: subagent.ts move [-h] (--to new-parent-cid | --top-level) cid",
+  tag: "usage: subagent.ts tag [-h] [--add tags] [--remove tags] cid",
+  rm: "usage: subagent.ts rm [-h] cid [cid ...]",
   revive:
-    "usage: subagent.py revive [-h] [--top-level] [--parent cid] [--from PATH | target]",
+    "usage: subagent.ts revive [-h] [--top-level] [--parent cid] [--from PATH | target]",
 };
 
 export class CliFailure extends Error {
@@ -198,13 +229,13 @@ export function parserFailure(
 ): never {
   if (maybeMessage === undefined) {
     const message = normalizedParserMessage(String(commandOrMessage));
-    throw new CliFailure(`${USAGE.root}\nsubagent.py: error: ${message}\n`, 2);
+    throw new CliFailure(`${USAGE.root}\nsubagent.ts: error: ${message}\n`, 2);
   }
   const command = commandOrMessage;
   const message = normalizedParserMessage(maybeMessage);
   const usage = USAGE[command ?? "root"] ?? USAGE.root!;
   throw new CliFailure(
-    `${usage}\nsubagent.py${command ? ` ${command}` : ""}: error: ${message}\n`,
+    `${usage}\nsubagent.ts${command ? ` ${command}` : ""}: error: ${message}\n`,
     2,
   );
 }
@@ -244,6 +275,7 @@ export type Parsed = {
   command: string;
   positional: string[];
   options: Map<string, string | true>;
+  alternatives?: string[];
 };
 
 export function parseArguments(args: string[], moduleHelp: string): Parsed {
@@ -281,9 +313,12 @@ export function parseArguments(args: string[], moduleHelp: string): Parsed {
       takesValue.add("--title");
       takesValue.add("--effort");
       takesValue.add("--remote");
+      takesValue.add("--environment");
       takesValue.add("--worktree");
       takesValue.add("--worktree-source");
       takesValue.add("--commit");
+      takesValue.add("--permissions");
+      takesValue.add("--permissions-json");
       switches.add("--sibling");
       switches.add("--taken-over");
       break;
@@ -298,8 +333,16 @@ export function parseArguments(args: string[], moduleHelp: string): Parsed {
       switches.add("--tree");
       switches.add("--all");
       switches.add("--deleted");
-      takesValue.add("--role");
-      takesValue.add("--limit");
+      switches.add("--conversation");
+      for (const flag of [
+        "--role",
+        "--limit",
+        "--since",
+        "--until",
+        "--or",
+        "--cursor",
+      ])
+        takesValue.add(flag);
       break;
     case "status":
       switches.add("--subtree");
@@ -313,6 +356,7 @@ export function parseArguments(args: string[], moduleHelp: string): Parsed {
       break;
     case "move":
       takesValue.add("--to");
+      switches.add("--top-level");
       break;
     case "tag":
       takesValue.add("--add");
@@ -326,6 +370,7 @@ export function parseArguments(args: string[], moduleHelp: string): Parsed {
   }
   const positional: string[] = [];
   const options = new Map<string, string | true>();
+  const alternatives: string[] = [];
   let terminated = false;
   for (let i = 1; i < args.length; i++) {
     const arg = args[i]!;
@@ -358,6 +403,7 @@ export function parseArguments(args: string[], moduleHelp: string): Parsed {
       if (value === undefined || (inline === undefined && looksLikeOption)) {
         parserFailure(command, `argument ${flag}: expected one argument`);
       }
+      if (command === "search" && flag === "--or") alternatives.push(value!);
       const earlier = options.get(flag);
       options.set(
         flag,
@@ -395,7 +441,7 @@ export function parseArguments(args: string[], moduleHelp: string): Parsed {
     idle: { min: 0, max: 1 },
     tail: { min: 1, max: 1 },
     wait: { min: 1, max: Infinity },
-    move: { min: 1, max: 1, required: ["--to"] },
+    move: { min: 1, max: 1 },
     tag: { min: 1, max: 1 },
     rm: { min: 1, max: Infinity },
     revive: {
@@ -439,6 +485,8 @@ export function parseArguments(args: string[], moduleHelp: string): Parsed {
       `unrecognized arguments: ${positional.slice(rule.max).join(" ")}`,
     );
   }
+  if (command === "move" && options.has("--to") === options.has("--top-level"))
+    parserFailure(command, "choose exactly one of --to or --top-level");
   if (command === "create") {
     for (const flag of ["--worktree-source", "--commit"]) {
       if (options.has(flag) && !options.has("--worktree"))
@@ -453,10 +501,10 @@ export function parseArguments(args: string[], moduleHelp: string): Parsed {
         command,
         `argument --effort: invalid int value: '${effort}'`,
       );
-    if (effort !== undefined && ![1, 2, 3, 4, 5].includes(Number(effort))) {
+    if (effort !== undefined && !isEffortLevel(Number(effort))) {
       parserFailure(
         command,
-        `argument --effort: invalid choice: '${effort}' (choose from 1, 2, 3, 4, 5)`,
+        `argument --effort: invalid choice: '${effort}' (choose from ${EFFORT_LEVELS.join(", ")})`,
       );
     }
   }
@@ -477,6 +525,10 @@ export function parseArguments(args: string[], moduleHelp: string): Parsed {
     }
   }
   if (command === "search") {
+    if (options.has("--conversation") && options.has("--role"))
+      parserFailure(command, "choose --conversation or --role, not both");
+    if (alternatives.length > 7)
+      parserFailure(command, "use at most seven --or alternatives");
     if (
       options.has("--all") &&
       (options.has("--tree") || positional.length > 1)
@@ -508,5 +560,10 @@ export function parseArguments(args: string[], moduleHelp: string): Parsed {
   }
   if (command === "status" && options.has("--subtree") && !positional.length)
     parserFailure(command, "--subtree requires an agent id");
-  return { command, positional, options };
+  return {
+    command,
+    positional,
+    options,
+    ...(alternatives.length ? { alternatives } : {}),
+  };
 }

@@ -10,8 +10,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import {
-  getBootId,
-  prepareBootId,
   RegistryStore,
   type ShellRecord,
 } from "../../../../src/extensions/core/shells/persist.ts";
@@ -41,7 +39,6 @@ function rec(over: Partial<ShellRecord> = {}): ShellRecord {
     logPath: "/tmp/pi-bg-shell/x.log",
     status: "running",
     exitCode: null,
-    identity: "999",
     updatedAt: Date.now(),
     ...over,
   };
@@ -51,7 +48,6 @@ function rec(over: Partial<ShellRecord> = {}): ShellRecord {
 test("store: session id scopes the directory; write then readAll round-trips", async () => {
   const base = tmpBase();
   const store = new RegistryStore(base, "sess-A");
-  assert.ok(store.sessionScoped);
   assert.ok(store.dir.includes("sess-A"));
   const active = store.write(rec({ id: "one" }));
   const queued = store.write(rec({ id: "one", command: "sleep 300" }));
@@ -100,14 +96,6 @@ test("store: session id scopes the directory; write then readAll round-trips", a
     assert.equal(result.requests, 3);
     assert.deepEqual(result.blocking, []);
   }
-});
-
-test("store: missing session id degrades to an unscoped dir but still works", async () => {
-  const base = tmpBase();
-  const store = new RegistryStore(base, undefined);
-  assert.equal(store.sessionScoped, false);
-  await store.write(rec({ id: "x" }));
-  assert.equal((await store.readAll()).length, 1);
 });
 
 test("store: write is atomic — no torn/temp files are left behind", async () => {
@@ -302,14 +290,4 @@ test("store: acknowledging a completion removes its terminated record file", asy
   assert.equal((await store.readRecord("live"))?.status, "running");
   assert.equal((await store.readRecord("live"))?.completion, undefined);
   assert.deepEqual(await store.loadPendingCompletions(), []);
-});
-
-// Regression: #3111 Boot identity is prepared once before synchronous signal checks.
-test("getBootId is stable within the process", async () => {
-  await prepareBootId();
-  const boot = getBootId();
-  await prepareBootId();
-  assert.equal(getBootId(), boot);
-  if (process.platform === "linux")
-    assert.match(getBootId()!, /^[0-9a-f-]{8,64}$/i);
 });

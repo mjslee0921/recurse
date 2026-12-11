@@ -1,7 +1,8 @@
-// Deferred settings share validation and connection operations with Settings.
-// The bundled recurse-settings skill holds usage; schemas load on demand.
-// Mutations require an operator request; file paths use the tool cwd.
+// Native settings share validation and connection operations with Settings.
+// The bundled recurse-settings skill holds usage.
+// Mutations require operator requests; custom CSS uses shared theme validation.
 // Tree links name local roots without granting access or changing state.
+import type { Context } from "@earendil-works/chord/context";
 import { Type } from "typebox";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -13,9 +14,16 @@ import {
 } from "../../../branding";
 import {} from "@earendil-works/pi-ai";
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
-import { Config, EFFORT_MAX_LEVEL, EFFORT_MIN_LEVEL } from "../../../config";
+import { Config } from "../../../config";
+import { SETTINGS_GROUPS } from "../../../permissions";
+import {
+  EFFORT_LEVELS,
+  EFFORT_MAX_LEVEL,
+  EFFORT_MIN_LEVEL,
+} from "../../../shared/effort_levels";
 import {
   readThemeSettings,
+  MAX_THEME_CSS_LENGTH,
   themeDefaults,
   writeThemeSettings,
   type ThemePalette,
@@ -23,12 +31,11 @@ import {
 import type { SidebarScript } from "../../../sidebar_script";
 
 function levels(config: Config) {
-  const ladder = config.effortLevels();
-  const reachability = config.effortLevelReachability();
+  const ladder = config.levels.effortLevels();
+  const reachability = config.levels.effortLevelReachability();
   return {
     levels: Object.fromEntries(
-      Array.from({ length: EFFORT_MAX_LEVEL }, (_, index) => {
-        const level = index + EFFORT_MIN_LEVEL;
+      EFFORT_LEVELS.map((level) => {
         const flag = reachability[level];
         return [
           String(level),
@@ -41,7 +48,7 @@ function levels(config: Config) {
         ];
       }),
     ),
-    default_level: config.defaultEffortLevel(),
+    default_level: config.levels.defaultEffortLevel(),
   };
 }
 
@@ -74,6 +81,18 @@ function ghosttyPalette(name: string, text: string): ThemePalette {
   return result;
 }
 
+/** Bound file reads before shared character-count validation. */
+async function readThemeCss(path: string): Promise<string> {
+  const css = await Bun.file(path)
+    .slice(0, MAX_THEME_CSS_LENGTH * 4 + 1)
+    .text();
+  if (css.length > MAX_THEME_CSS_LENGTH)
+    throw new Error(
+      `Custom CSS must contain at most ${MAX_THEME_CSS_LENGTH} characters.`,
+    );
+  return css;
+}
+
 function required<T>(value: T | undefined, name: string): T {
   if (value === undefined)
     throw new Error(`${name} is required for this action.`);
@@ -88,40 +107,37 @@ export function createSettings(
     request(label: string, url: string): Promise<void>;
     list(): unknown;
   },
+  environments?: {
+    add(label: string, address: string, token: string): Promise<unknown>;
+    remove(label: string): Promise<unknown>;
+    list(): unknown;
+  },
+  localCwd?: (conversationId: string, context: Context) => Promise<string>,
 ) {
   return defineExtension({
     name: "recurse-settings",
     tools: [
       defineTool({
         name: "recurse_settings",
-        deferred: true,
         description:
-          "Change Recurse settings; read the recurse-settings skill first.",
+          "View or change Recurse settings. set_level applies to new agents and agents whose level is chosen again.",
         parameters: Type.Object({
-          action: Type.Union([
-            Type.Literal("add_remote"),
-            Type.Literal("list_remotes"),
-            Type.Literal("set_name"),
-            Type.Literal("reset_name"),
-            Type.Literal("set_icon"),
-            Type.Literal("reset_icon"),
-            Type.Literal("share_link"),
-            Type.Literal("levels"),
-            Type.Literal("set_level"),
-            Type.Literal("themes"),
-            Type.Literal("select_theme"),
-            Type.Literal("add_theme"),
-            Type.Literal("remove_theme"),
-            Type.Literal("sidebar_script"),
-            Type.Literal("set_sidebar_script"),
-            Type.Literal("undo_sidebar_script"),
-            Type.Literal("reset_sidebar_script"),
-          ]),
+          action: Type.Union(
+            Object.values(SETTINGS_GROUPS)
+              .flat()
+              .map((action) => Type.Literal(action)),
+          ),
           label: Type.Optional(
-            Type.String({ description: "Remote label for add_remote." }),
+            Type.String({
+              description:
+                "Remote (1-6 characters) or environment (1-63) label.",
+            }),
           ),
           url: Type.Optional(
-            Type.String({ description: "Remote URL for add_remote." }),
+            Type.String({
+              description:
+                "Remote URL, or environment address for add_environment.",
+            }),
           ),
           script: Type.Optional(
             Type.String({
@@ -180,12 +196,21 @@ export function createSettings(
           path: Type.Optional(
             Type.String({
               description:
-                "PNG/SVG file for set_icon or Ghostty palette file for add_theme; relative to current cwd. No stdin.",
+                "PNG/SVG file for set_icon, Ghostty palette file for add_theme, or environment token file for add_environment; relative to current cwd. No stdin.",
+            }),
+          ),
+          css_path: Type.Optional(
+            Type.String({
+              description:
+                "CSS file for add_theme or selecting an existing custom theme; at most 50,000 characters, relative to cwd.",
             }),
           ),
         }),
         executionMode: "sequential",
-        async execute(args, api) {
+        async execute(args, api, context) {
+          const here =
+            (await localCwd?.(String(api.conversationId), context)) ??
+            api.env!.cwd;
           let result: unknown;
           if (args.action === "add_remote" || args.action === "list_remotes") {
             if (!remotes) throw new Error("Remote settings are unavailable.");
@@ -198,6 +223,53 @@ export function createSettings(
                 note: `Backend ${label} (${url}) needs sign-in: ask the operator to enter its password in Settings → Remotes.`,
               };
             } else result = remotes.list();
+          } else if (
+            args.action.endsWith("_environment") ||
+            args.action === "list_environments"
+          ) {
+            if (!environments)
+              throw new Error("Environment settings are unavailable.");
+            if (args.action === "add_environment") {
+              const token = (
+                await readFile(
+                  resolve(here, required(args.path, "path")),
+                  "utf8",
+                )
+              ).trim();
+              result = await environments.add(
+                required(args.label, "label"),
+                required(args.url, "url"),
+                token,
+              );
+            } else if (args.action === "remove_environment")
+              result = await environments.remove(required(args.label, "label"));
+            else result = environments.list();
+          } else if (args.action.endsWith("permissions")) {
+            const sets = config.permissions;
+            if (args.action === "set_permissions")
+              await sets.save(
+                required(args.name, "name"),
+                JSON.parse(
+                  await readFile(
+                    resolve(here, required(args.path, "path")),
+                    "utf8",
+                  ),
+                ),
+              );
+            else if (args.action === "remove_permissions")
+              await sets.remove(required(args.name, "name"));
+            else if (args.action === "set_default_permissions")
+              await sets.setDefault(required(args.name, "name"));
+            const listed = await sets.list();
+            result = {
+              default: listed.default,
+              sets: Object.fromEntries(
+                listed.sets.map(({ name, built_in, set }) => [
+                  name,
+                  `${built_in ? "built in; " : ""}${JSON.stringify(set)}`,
+                ]),
+              ),
+            };
           } else if (args.action.endsWith("sidebar_script")) {
             if (!sidebar) throw new Error("The sidebar script is unavailable.");
             const { script, by } = sidebar;
@@ -255,7 +327,7 @@ export function createSettings(
                     : {
                         icon: await readIcon(
                           Bun.file(
-                            resolve(api.env!.cwd, required(args.path, "path")),
+                            resolve(here, required(args.path, "path")),
                           ).stream(),
                         ),
                       };
@@ -265,7 +337,7 @@ export function createSettings(
             );
           } else if (args.action === "levels") result = levels(config);
           else if (args.action === "set_level") {
-            result = await config.setEffortLevel(
+            result = await config.levels.setEffortLevel(
               required(args.level, "level"),
               required(args.model, "model"),
               required(args.reasoning, "reasoning"),
@@ -281,8 +353,10 @@ export function createSettings(
                 );
               const palette = ghosttyPalette(
                 required(args.name, "name"),
-                await readFile(resolve(api.env!.cwd, file), "utf8"),
+                await readFile(resolve(here, file), "utf8"),
               );
+              if (args.css_path !== undefined)
+                palette.css = await readThemeCss(resolve(here, args.css_path));
               settings = await writeThemeSettings(path, {
                 custom: [
                   ...settings.custom.filter((p) => p.name !== palette.name),
@@ -304,7 +378,19 @@ export function createSettings(
               const name = required(args.name, "name");
               if ((args.dark === undefined) !== (args.light === undefined))
                 throw new Error("Supply both dark and light palette names.");
+              let custom: ThemePalette[] | undefined;
+              if (args.css_path !== undefined) {
+                if (!settings.custom.some((p) => p.name === name))
+                  throw new Error(
+                    "CSS can only be attached to a custom theme.",
+                  );
+                const css = await readThemeCss(resolve(here, args.css_path));
+                custom = settings.custom.map((p) =>
+                  p.name === name ? { ...p, css } : p,
+                );
+              }
               settings = await writeThemeSettings(path, {
+                ...(custom === undefined ? {} : { custom }),
                 theme:
                   name === "system" && args.dark === undefined
                     ? settings.theme

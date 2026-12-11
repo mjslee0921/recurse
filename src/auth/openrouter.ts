@@ -7,12 +7,10 @@ import {
   type ProviderCredentialStore,
 } from "./provider_store";
 
-export const PROVIDER = "openrouter";
-export const ENV_VAR = "OPENROUTER_API_KEY";
+const PROVIDER = "openrouter";
+const ENV_VAR = "OPENROUTER_API_KEY";
 
-type Dict = Record<string, unknown>;
-
-export interface OpenRouterOptions {
+interface OpenRouterOptions {
   store: ProviderCredentialStore;
   env: Readonly<Record<string, string | undefined>>;
 }
@@ -20,7 +18,11 @@ export interface OpenRouterOptions {
 export class OpenRouterAuth {
   constructor(private readonly options: OpenRouterOptions) {}
 
-  async authStatus(): Promise<Dict> {
+  async authStatus(): Promise<{
+    configured: boolean;
+    type?: string;
+    label?: string;
+  }> {
     const [selected, key] = await this.options.store.storedApiKey(PROVIDER);
     if (key)
       return { configured: true, type: "api_key", label: "OpenRouter API key" };

@@ -1,3 +1,4 @@
+import "./fixtures/isolated_home";
 import { afterAll, describe, expect, test } from "bun:test";
 import {
   mkdirSync,
@@ -91,7 +92,6 @@ describe("tool environment", () => {
       const inputs = launchInputs();
       const result = buildEnv(inputs, {
         cid: o.cid,
-        safetyOff: o.safety_off,
         model: o.model,
         maximumContextWindow: o.maximum_context_window,
         agentTmpdir: o.agent_tmpdir,
@@ -130,8 +130,7 @@ describe("tool environment", () => {
         "RECURSE_GLOBAL_AGENTS_PATH",
       ])
         expect(env[key]).toBeUndefined();
-      if (o.safety_off) expect(env.PI_SAFETY_OFF).toBe("1");
-      else expect(env.PI_SAFETY_OFF).toBeUndefined();
+      expect(env.PI_SAFETY_OFF).toBeUndefined();
       expect(env.RECURSE_MODEL_POLICY).not.toBe("forged");
       expect(env.RECURSE_TURN_CONTEXT_KEY).toBe(
         o.turn_context_key || undefined,
@@ -159,7 +158,7 @@ describe("skill discovery", () => {
       {
         name: "recurse-settings",
         description:
-          "Manage Recurse effort levels, remotes, themes, app name/icon and sidebar settings.",
+          "Manage Recurse effort levels, permission sets, remotes, themes, app name/icon and sidebar settings.",
       },
     ]);
   });

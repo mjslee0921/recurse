@@ -1,9 +1,32 @@
 import { expect } from "bun:test";
 import { mkdir } from "node:fs/promises";
 import { expect as browserExpect } from "playwright/test";
-import { postFixture, waitForLayout, type BrowserTest } from "./common";
+import { postFixture, type BrowserTest } from "./harness";
+import { waitForLayout } from "./app_page";
 
 export const tests: BrowserTest[] = [
+  // Regression: #3339 native publication summaries name the published files.
+  async function test_native_publication_summary(browser, base) {
+    for (const [fixture, expected] of [
+      ["seed-live-publications", ["Published 1 file", "Published 1 file"]],
+      ["seed-live-pair", ["Published 2 files"]],
+    ] as const) {
+      const { demo } = await postFixture(base, fixture);
+      const page = await browser.newPage();
+      try {
+        await page.goto(`${base}#agent=${demo}`);
+        for (const width of [1280, 390]) {
+          await page.setViewportSize({ width, height: 900 });
+          const summary = page.locator(".activity-group-summary .turn-summary");
+          await browserExpect(summary).toHaveText([...expected]);
+          await page.reload();
+          await browserExpect(summary).toHaveText([...expected]);
+        }
+      } finally {
+        await page.close();
+      }
+    }
+  },
   // Feature: #3021 thread images show filenames without letterboxed frames.
   async function test_image_filename_captions(browser, base) {
     const page = await browser.newPage();
@@ -36,7 +59,7 @@ export const tests: BrowserTest[] = [
       const longName =
         "training-loss-validation-results-with-a-long-filename.png";
       await page.locator("#file-input").setInputFiles(
-        ["image.png", longName].map((name) => ({
+        ["image.png", longName, "a.png", "b.png", "c.png"].map((name) => ({
           name,
           mimeType: "image/png",
           buffer: Buffer.from(png, "base64"),
@@ -46,11 +69,11 @@ export const tests: BrowserTest[] = [
         page.locator(
           "#attachments .attach-chip:not(.uploading):not(.failed) img",
         ),
-      ).toHaveCount(2);
+      ).toHaveCount(5);
       await page.locator("#input").fill("Here is the uploaded image.");
       await page.locator("#send").click();
       await page
-        .getByText("Acknowledged. Images: 2", { exact: true })
+        .getByText("Acknowledged. Images: 5", { exact: true })
         .waitFor();
       for (const width of [1280, 390]) {
         await page.setViewportSize({ width, height: 900 });
@@ -142,7 +165,7 @@ export const tests: BrowserTest[] = [
       await page.close();
     }
   },
-  // Feature: #2951 live publications reach the open thread and Files while the turn continues.
+  // Feature: #2951 live publications reach the open thread and Files while the turn continues (also Regression: #3887 a backgrounded script's publications stayed off the open thread.)
   async function test_live_publication_arrives_on_open_stream(browser, base) {
     const { agent } = await postFixture(base, "seed-live-publication");
     const page = await browser.newPage({
@@ -223,12 +246,13 @@ export const tests: BrowserTest[] = [
         },
       );
       expect(sent.ok()).toBeTrue();
-      await page.locator(".working.live-panel").waitFor();
+      await page.locator(".working.status-bar").waitFor();
       for (const prefix of ["live", "nested"])
         for (let i = 0; i < 5; i++) {
           const name = `${prefix}-report-${i}.txt`;
           await page
-            .getByRole("button", { name: `Open ${name} in Files` })
+            .locator("#messages")
+            .getByRole("link", { name: `Open ${name}`, exact: true })
             .waitFor();
           await pane.locator(".files-card", { hasText: name }).waitFor();
         }
@@ -243,9 +267,10 @@ export const tests: BrowserTest[] = [
       );
       await page.evaluate(() => ((globalThis as any).stallLiveEvents = true));
       await reconnected;
-      await postFixture(base, "advance-live-publication");
+      await postFixture(base, "release", { agent, gate: "advance" });
       await page
-        .getByRole("button", { name: "Open recovered-report.txt in Files" })
+        .locator("#messages")
+        .getByRole("link", { name: "Open recovered-report.txt", exact: true })
         .waitFor();
       await pane
         .locator(".files-card", { hasText: "recovered-report.txt" })
@@ -272,7 +297,7 @@ export const tests: BrowserTest[] = [
         route.abort(),
       );
       await page.evaluate(() => ((globalThis as any).stallLiveEvents = true));
-      await postFixture(base, "release-live-publication");
+      await postFixture(base, "release", { agent, gate: "finish" });
       await page.waitForFunction(
         () => !(globalThis as any).document.querySelector("#send.stop"),
       );
@@ -288,8 +313,15 @@ export const tests: BrowserTest[] = [
           ),
       );
       expect(await page.locator("#send.stop").count()).toBe(0);
+      await page.unroute(`**/api/conversations/${agent}/view**`);
+      await page.reload();
+      await browserExpect(
+        page.locator(".activity-group-summary .turn-summary"),
+      ).toHaveText(
+        "Ran 2 commands, published 11 files, 1 background shell finished",
+      );
     } finally {
-      await postFixture(base, "release-live-publication");
+      await postFixture(base, "release", { agent, gate: "finish" });
       await page.close();
     }
   },
@@ -297,24 +329,52 @@ export const tests: BrowserTest[] = [
   async function test_idle_stalled_stream_reconnects(browser, base) {
     const { agent } = await postFixture(base, "seed-durable-clear");
     const page = await browser.newPage();
-    await page.addInitScript(() => {
+    const reads = new Set<unknown>();
+    let advanced = false;
+    let failedReads = 0;
+    page.on("request", (request) => {
+      const path = new URL(request.url()).pathname;
+      if (
+        [
+          `/api/conversations/${agent}`,
+          `/api/conversations/${agent}/view`,
+        ].includes(path)
+      )
+        reads.add(request);
+    });
+    page.on("requestfinished", (request) => reads.delete(request));
+    page.on("requestfailed", (request) => {
+      if (reads.delete(request) && advanced) failedReads++;
+    });
+    await page.addInitScript((agent) => {
       const browser = globalThis as any;
       const fetch = browser.fetch.bind(browser);
+      const now = browser.performance.now.bind(browser.performance);
+      browser.idleClockOffset = 0;
+      browser.performance.now = () => now() + browser.idleClockOffset;
       browser.stallIdleEvents = false;
       browser.idleStreamChunks = 0;
+      browser.idleDroppedChunks = 0;
+      browser.idleWakeEvents = 0;
+      for (const event of ["focus", "pageshow", "online"])
+        browser.addEventListener(event, () => browser.idleWakeEvents++);
+      browser.document.addEventListener(
+        "visibilitychange",
+        () => browser.idleWakeEvents++,
+      );
       browser.fetch = async (...args: any[]) => {
         const response = await fetch(...args);
         if (
-          !new URL(String(args[0]), browser.location.href).pathname.endsWith(
-            "/events",
-          ) ||
+          new URL(String(args[0]), browser.location.href).pathname !==
+            `/api/conversations/${agent}/events` ||
           !response.body
         )
           return response;
         const body = response.body.pipeThrough(
           new TransformStream({
             transform(chunk, controller) {
-              if (!browser.stallIdleEvents) {
+              if (browser.stallIdleEvents) browser.idleDroppedChunks++;
+              else {
                 browser.idleStreamChunks++;
                 controller.enqueue(chunk);
               }
@@ -326,7 +386,7 @@ export const tests: BrowserTest[] = [
           headers: response.headers,
         });
       };
-    });
+    }, agent);
     try {
       const connected = page.waitForResponse(
         (response) =>
@@ -339,8 +399,12 @@ export const tests: BrowserTest[] = [
       await page.waitForFunction(
         () => (globalThis as any).idleStreamChunks > 0,
       );
+      expect(await page.locator("#send.stop").count()).toBe(0);
       const before = await page.evaluate(
         () => (globalThis as any).idleStreamChunks,
+      );
+      const wakes = await page.evaluate(
+        () => (globalThis as any).idleWakeEvents,
       );
       await page.route(
         (url) => url.pathname === `/api/conversations/${agent}/events`,
@@ -355,14 +419,39 @@ export const tests: BrowserTest[] = [
         (request) =>
           new URL(request.url()).pathname ===
           `/api/conversations/${agent}/events`,
-        { timeout: 160_000 },
       );
+      void reconnected.catch(() => {});
       await page.evaluate(() => ((globalThis as any).stallIdleEvents = true));
+      const cleared = await page.request.post(
+        `${base}api/conversations/${agent}/clear`,
+      );
+      expect(cleared.ok()).toBeTrue();
+      await page.waitForFunction(
+        () => (globalThis as any).idleDroppedChunks > 0,
+      );
+      await browserExpect.poll(() => reads.size).toBe(0);
+      expect(
+        await page.evaluate(() => (globalThis as any).idleStreamChunks),
+      ).toBe(before);
+      expect(
+        await page.evaluate(() => (globalThis as any).stallIdleEvents),
+      ).toBeTrue();
+      advanced = true;
+      console.log(
+        "Idle stream: dropped real bytes with no focused read pending; advancing clock",
+      );
+      await page.evaluate(
+        () => ((globalThis as any).idleClockOffset += 135_000),
+      );
       await reconnected;
       await page.waitForFunction(
         (count) => (globalThis as any).idleStreamChunks > count,
         before,
       );
+      expect(failedReads).toBe(0);
+      expect(
+        await page.evaluate(() => (globalThis as any).idleWakeEvents),
+      ).toBe(wakes);
       await page.route(`**/api/conversations/${agent}/view**`, (route) =>
         route.abort(),
       );
@@ -416,10 +505,10 @@ export const tests: BrowserTest[] = [
         .getByRole("button", { name: "Open in Files" })
         .click();
       const detail = page.locator(
-        '.pane-col[data-pane="files"] .files-detail img',
+        ".pane-col.file-tab:visible .files-detail img",
       );
       await page.waitForFunction(
-        `document.querySelector('.pane-col[data-pane="files"] .files-detail img')?.naturalWidth === 800`,
+        `document.querySelector(".pane-col.file-tab .files-detail img")?.naturalWidth === 800`,
       );
       expect(await detail.getAttribute("src")).toMatch(/\/preview$/);
       const older = await browser.newPage({
@@ -442,7 +531,7 @@ export const tests: BrowserTest[] = [
       await page.close();
     }
   },
-  // Regression: #2917 departed image downloads must not hold the next conversation's connections.
+  // Regression: #3219 Reloaded gallery images must enter the viewport before loading.
   async function test_departed_images_cancel_on_switch(browser, base) {
     const gallery = await postFixture(base, "seed-large-image-gallery");
     const target = await postFixture(base, "seed-image-navigation");
@@ -452,7 +541,7 @@ export const tests: BrowserTest[] = [
     const held: import("playwright").Route[] = [];
     const targetHeld: import("playwright").Route[] = [];
     let onRestored: ((route: import("playwright").Route) => void) | undefined;
-    let restoredSrc: string | null = null;
+    let restoredUrl: string | null = null;
     try {
       await page.route(`**/api/conversations/${target.demo}**`, (route) => {
         targetHeld.push(route);
@@ -461,8 +550,7 @@ export const tests: BrowserTest[] = [
         `**/api/conversations/${gallery.demo}/attachments/**`,
         (route) => {
           held.push(route);
-          if (restoredSrc && route.request().url().endsWith(restoredSrc))
-            onRestored?.(route);
+          if (route.request().url() === restoredUrl) onRestored?.(route);
         },
       );
       const imageRequest = page.waitForRequest((request) =>
@@ -473,34 +561,25 @@ export const tests: BrowserTest[] = [
       await page.goto(`${base}#agent=${gallery.demo}`, {
         waitUntil: "domcontentloaded",
       });
-      await imageRequest;
-      await page
-        .locator("#messages img")
-        .first()
-        .waitFor({ state: "attached" });
-      await page.waitForFunction(
-        () =>
-          (globalThis as any).document.querySelectorAll("#messages img[src]")
-            .length > 0,
-      );
-      const outgoing = await page
-        .locator("#messages img")
-        .first()
-        .elementHandle();
+      const requested = await imageRequest;
+      const imagePath = new URL(requested.url()).pathname;
+      const selected = page.locator(`#messages img[src="${imagePath}"]`);
+      await selected.waitFor({ state: "attached" });
+      const outgoing = await selected.elementHandle();
       expect(outgoing).not.toBeNull();
       const originalSrc = await outgoing!.getAttribute("src");
-      const cancelled = page.waitForEvent("requestfailed", (request) =>
-        request
-          .url()
-          .includes(`/api/conversations/${gallery.demo}/attachments/`),
+      expect(new URL(originalSrc!, base).href).toBe(requested.url());
+      const cancelled = page.waitForEvent(
+        "requestfailed",
+        (request) => request.url() === requested.url(),
       );
       await page.locator(`.agent[data-id="${target.demo}"]`).click();
       await page.waitForFunction(
-        (image) => !image.hasAttribute("src"),
+        (image) => !image!.hasAttribute("src"),
         outgoing,
       );
       await cancelled;
-      restoredSrc = originalSrc;
+      restoredUrl = requested.url();
       const restoredRequest = new Promise<import("playwright").Route>(
         (resolve, reject) => {
           onRestored = resolve;
@@ -512,6 +591,7 @@ export const tests: BrowserTest[] = [
       await page.locator(`.agent[data-id="${gallery.demo}"]`).click();
       expect(await outgoing!.getAttribute("src")).toBe(originalSrc);
       expect(await outgoing!.evaluate((image) => image.isConnected)).toBeTrue();
+      await selected.scrollIntoViewIfNeeded();
       await (await restoredRequest).continue();
       await outgoing!.evaluate((image) => (image as any).decode());
       for (const route of targetHeld) await route.abort().catch(() => {});
@@ -526,7 +606,7 @@ export const tests: BrowserTest[] = [
       expect(draftImage).not.toBeNull();
       await page.locator("#new-top").click();
       await page.waitForFunction(
-        (image) => !image.hasAttribute("src"),
+        (image) => !image!.hasAttribute("src"),
         draftImage,
       );
       for (const route of held) await route.abort().catch(() => {});
@@ -534,14 +614,14 @@ export const tests: BrowserTest[] = [
       await page.goto(`${base}?image-test=1#agent=${gallery.demo}`, {
         waitUntil: "domcontentloaded",
       });
-      const image = page.locator("#messages img").first();
-      await image.waitFor({ state: "attached" });
-      await page.waitForFunction(() => {
+      await selected.waitFor({ state: "attached" });
+      await selected.scrollIntoViewIfNeeded();
+      await page.waitForFunction((path) => {
         const image = (globalThis as any).document.querySelector(
-          "#messages img",
+          `#messages img[src="${path}"]`,
         );
         return image?.complete && image.naturalWidth > 0;
-      });
+      }, imagePath);
     } finally {
       for (const route of targetHeld) await route.abort().catch(() => {});
       for (const route of held) await route.abort().catch(() => {});
@@ -565,7 +645,6 @@ export const tests: BrowserTest[] = [
             );
             expect(await images.count()).toBe(1);
             await browserExpect(images).toBeVisible();
-            expect(await images.isVisible()).toBeTrue();
             await images.evaluate((el: any) => el.decode());
             await browserExpect(
               images.locator("..").locator(".image-filename"),
@@ -640,10 +719,8 @@ export const tests: BrowserTest[] = [
         for (const name of ["first-report.txt", "second-report.txt"])
           expect(
             await page
-              .getByRole("button", {
-                name: `Open ${name} in Files`,
-                exact: true,
-              })
+              .locator("#messages")
+              .getByRole("link", { name: `Open ${name}`, exact: true })
               .isVisible(),
           ).toBeTrue();
         const group = page.locator(".activity-group-toggle").last();
@@ -675,5 +752,57 @@ export const tests: BrowserTest[] = [
     }
     expect(counts).toEqual([2, 2]);
     expect(imageCounts).toEqual([2, 2]);
+  },
+  async function test_large_upload_progress_cancel_and_cap(browser, base) {
+    const { demo } = await postFixture(base, "seed-live-pair");
+    const page = await browser.newPage();
+    try {
+      const isUpload = (url: string) =>
+        url.includes("/api/attachments?") && url.includes("filename=big.bin");
+      const failed = page.waitForEvent("requestfailed", (request) =>
+        isUpload(request.url()),
+      );
+      const cdp = await page.context().newCDPSession(page);
+      await cdp.send("Network.enable");
+      await cdp.send("Network.emulateNetworkConditions", {
+        offline: false,
+        latency: 0,
+        downloadThroughput: -1,
+        uploadThroughput: 256 * 1024,
+      });
+      await page.goto(`${base}#agent=${demo}`);
+      await page.locator("#input").waitFor();
+      await page.locator("#file-input").setInputFiles({
+        name: "big.bin",
+        mimeType: "application/octet-stream",
+        buffer: Buffer.alloc(26 * 1024 * 1024, 7),
+      });
+      const chip = page.locator("#attachments .attach-chip.uploading");
+      await browserExpect(
+        chip.getByRole("progressbar", { name: "Uploading big.bin" }),
+      ).toBeVisible();
+      await chip.getByRole("button", { name: "Remove big.bin" }).click();
+      await browserExpect(
+        page.locator("#attachments .attach-chip"),
+      ).toHaveCount(0);
+      expect(isUpload((await failed).url())).toBeTrue();
+      await page.evaluate(() => {
+        const file = new File(["x"], "huge.bin");
+        Object.defineProperty(file, "size", { value: 2 ** 30 + 1 });
+        const drop = new Event("drop", { bubbles: true, cancelable: true });
+        Object.defineProperty(drop, "dataTransfer", {
+          value: { files: [file], types: ["Files"] },
+        });
+        document.querySelector("#composer")!.dispatchEvent(drop);
+      });
+      await browserExpect(page.locator("#attachments [role=alert]")).toHaveText(
+        "Not attached: huge.bin is larger than 1 GB, the largest file you can attach.",
+      );
+      await browserExpect(
+        page.locator("#attachments .attach-chip"),
+      ).toHaveCount(0);
+    } finally {
+      await page.close();
+    }
   },
 ];

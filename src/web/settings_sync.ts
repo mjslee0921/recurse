@@ -6,8 +6,8 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { ConnectedBackends } from "../backends/connected";
 import { SYNC_KINDS, stable, type SyncItem } from "../backends/settings_sync";
 import { requireBackendOperator } from "./backends";
-import { jsonDictBody } from "./login";
-import { HttpError, jsonResponse, type Router, type Exchange } from "./router";
+import { apiBody } from "./request";
+import { HttpError, type Router, type Exchange } from "./router";
 
 export function registerSettingsSyncRoutes(
   router: Router,
@@ -44,7 +44,7 @@ export function registerSettingsSyncRoutes(
       throw new HttpError(502, "Backend unreachable or response unavailable");
     }
   };
-  router.get("/api/backends/{label}/settings-sync", async (ex) => {
+  router.api("GET /api/backends/{label}/settings-sync", async (ex) => {
     requireBackendOperator(ex);
     const signal = AbortSignal.timeout(20_000);
     const models = await call(ex, signal, "/api/models");
@@ -72,21 +72,23 @@ export function registerSettingsSyncRoutes(
       }
       for (const [key, value] of Object.entries(after)) {
         const model = kind.model?.(key, value);
-        const missing = model !== undefined && !available.has(model);
+        const reason =
+          kind.unavailable?.(key, value, before) ??
+          (model !== undefined && !available.has(model)
+            ? `Model ${model} is not available on ${ex.params.label}`
+            : "");
         items.push({
           item: kind.title(key),
           path,
           key,
           before: before[key] ?? null,
           after: value,
-          status: missing
+          status: reason
             ? "unusable"
             : stable(before[key]) === stable(value)
               ? "same"
               : "change",
-          reason: missing
-            ? `Model ${model} is not available on ${ex.params.label}`
-            : "",
+          reason,
         });
       }
     }
@@ -107,11 +109,11 @@ export function registerSettingsSyncRoutes(
         items,
       }),
     ).toString("base64url");
-    return jsonResponse({ items, preview, signature: sign(preview) });
+    return { items, preview, signature: sign(preview) };
   });
-  router.post("/api/backends/{label}/settings-sync", async (ex) => {
+  router.api("POST /api/backends/{label}/settings-sync", async (ex) => {
     requireBackendOperator(ex);
-    const body = await jsonDictBody(ex);
+    const body = await apiBody(ex);
     if (
       typeof body.preview !== "string" ||
       body.preview.length > 128 * 1024 ||
@@ -138,10 +140,10 @@ export function registerSettingsSyncRoutes(
         else {
           const kind = SYNC_KINDS.find((kind) => kind.path === item.path)!;
           const current = await call(ex, signal, item.path);
-          if (
-            stable(kind.values(current)[item.key!] ?? null) !==
-            stable(item.before)
-          )
+          const values = kind.values(current);
+          const reason = kind.unavailable?.(item.key!, item.after, values);
+          if (reason) status = `refused: ${reason}`;
+          else if (stable(values[item.key!] ?? null) !== stable(item.before))
             status = `refused: changed on ${ex.params.label} since preview`;
           else if (item.status === "same") status = "unchanged";
           else {
@@ -159,6 +161,6 @@ export function registerSettingsSyncRoutes(
       }
       results.push({ item: item.item, status });
     }
-    return jsonResponse({ results });
+    return { results };
   });
 }

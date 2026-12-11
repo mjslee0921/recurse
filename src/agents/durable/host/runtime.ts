@@ -1,6 +1,9 @@
 // Loaded lazily by DurableHost; keep the server's --check import path light.
+import { defineDoc } from "@earendil-works/pi-durable";
+import { hookEnvironmentDoc } from "../../../extensions/extra/hooks/index.ts";
 export {
   AgentDoc,
+  CompactionTask,
   Harness,
   InboxDoc,
   LiveDoc,
@@ -8,12 +11,21 @@ export {
   configure,
   createRegistry,
   defineExtension,
+  GenerationTask,
   hook,
   ToolTask,
   wrapSection,
   wrapTool,
 } from "@earendil-works/pi-durable";
-export { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+export {
+  localFiles,
+  localEnvironment,
+  remoteFiles,
+} from "./local_environment.ts";
+export {
+  EnvironmentsDoc,
+  environmentTools,
+} from "../../../extensions/core/environments/index.ts";
 export {
   createEditTool,
   createReadTool,
@@ -21,9 +33,11 @@ export {
 } from "@earendil-works/pi-durable/tools";
 export {
   durableModels,
+  trustedModelCatalog,
   customProviderSync,
   providerToken,
   withRequestedEffort,
+  withCurrentToolNamesReplayed,
 } from "../models.ts";
 export { SqliteWorker, openWorkerSqliteStorage } from "../sqlite_worker.ts";
 export { createPromptExtension } from "../prompt_sections.ts";
@@ -31,6 +45,7 @@ export {
   DurableViews,
   pendingRows,
   thinkingText,
+  thinkingKey,
   compactionSummary,
 } from "../durable_rows.ts";
 export { createContext } from "../../../extensions/core/context/context.ts";
@@ -41,9 +56,12 @@ export { FffWorker } from "../../../extensions/extra/fff/fff_worker.ts";
 export {
   EnvironmentDoc,
   scopedEnvironment,
+  unprotectedOverrides,
   managedTools,
   changedOverrides,
 } from "../../../extensions/core/environment/managed_tools.ts";
+export { hookEnvironmentText } from "../../../extensions/extra/hooks/index.ts";
+export const HookEnvironmentDoc = defineDoc(hookEnvironmentDoc);
 export { createPublish } from "../../../extensions/core/environment/publish.ts";
 export { createArtifact } from "../../../extensions/core/environment/artifact.ts";
 export { createSettings } from "../../../extensions/core/settings/settings.ts";
@@ -70,7 +88,7 @@ export { CodemodeSandbox } from "@earendil-works/pi-codemode";
 export { ReplyTimesDoc, replyTimesExtension } from "../reply_times.ts";
 export { refusalsExtension } from "../refusals.ts";
 export { ReviveDoc, settleRevive } from "../revive_doc.ts";
-export { followConversation } from "../follow.ts";
+export { followConversation, listedShell } from "../follow.ts";
 export {
   SideDoc,
   copyFork,
@@ -86,9 +104,9 @@ export {
   createShells,
   stopConversationShells,
   recoverInterruptedCommands,
-  groupOf,
+  RegistryStore,
   SHELL_TASK,
-} from "../../../extensions/core/shells/shells.ts";
+} from "../../../extensions/core/shells/index.ts";
 export {
   writeContinuationNote,
   continuationNote,
@@ -97,6 +115,8 @@ export {
 export {
   createDurableSafety,
   setSafetyReviewOff,
+  safetyOffRevision,
   safetyReviewOff,
   safetyReviewUnavailable,
+  submitReviewed,
 } from "../../../extensions/core/safety/durable.ts";

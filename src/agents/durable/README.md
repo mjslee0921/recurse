@@ -1,34 +1,50 @@
 # Turns, prompts and compaction (Pi Durable)
 
-Pi Durable runs agent turns inside the Recurse server. This directory connects
-the agent tree to a Harness for each conversation: it opens storage, admits
-input, builds and captures requests, and reports finished work.
+Pi Durable gives each conversation one Harness for storage, input, request
+capture and run reports. Pi owns the turn, tool calls and request boundaries;
+Recurse admits input, [projects live state](../view/README.md) and reports
+runs. Runs outlive HTTP requests.
 
-**Source files:** [host.ts](host.ts) and [host/](host/) own Harness lifecycles;
-[sqlite_worker.ts](sqlite_worker.ts) owns storage execution;
-[prompt_resources.ts](prompt_resources.ts), [prompt_sections.ts](prompt_sections.ts),
-[../runtime/prompts.ts](../runtime/prompts.ts) and [request_capture.ts](request_capture.ts) and its
-[serialization worker](request_capture_worker.ts) build and capture requests; [report.ts](report.ts) and
-[report_holds.ts](report_holds.ts) report runs; [side_conversations.ts](side_conversations.ts)
-and [promotion.ts](promotion.ts) manage forks; the
-[compaction extension](../../extensions/core/context/durable-compaction.ts)
-manages context summaries.
+## Where things live
 
-## Harness and turns
+- [host/](host/README.md) owns Harness lifecycles: opening, recovery,
+  admission, clear, close, promotion, cold history, the tool registry and
+  where tools run.
+- [model_selection/](model_selection/) resolves model choices, which never
+  fall back; [models.ts](models.ts) resolves models and masks keys. Settings
+  owns credentials.
+- [stopping_error/](stopping_error/) is the shared refusal that fences
+  admission; [run_state_clock.ts](run_state_clock.ts) stamps snapshots.
+- Storage files: [sqlite_worker.ts](sqlite_worker.ts) and its
+  [thread](sqlite_thread.worker.ts), [archive.ts](archive.ts),
+  [import_archive.ts](import_archive.ts) and the revive files.
+- Prompts and capture: [prompt_resources.ts](prompt_resources.ts),
+  [prompt_sections.ts](prompt_sections.ts),
+  [../runtime/prompts.ts](../runtime/prompts.ts),
+  [request_capture.ts](request_capture.ts) and its
+  [serialization worker](request_capture_worker.ts),
+  [system_order.ts](system_order.ts) and [refusals.ts](refusals.ts).
+- Live state and reports: [follow.ts](follow.ts),
+  [durable_rows.ts](durable_rows.ts), [report.ts](report.ts),
+  [report_holds.ts](report_holds.ts), [reply_times.ts](reply_times.ts),
+  [activity.ts](activity.ts) and [failure_log.ts](failure_log.ts).
+- [side_conversations.ts](side_conversations.ts) and
+  [promotion](host/promotion.ts) manage forks; the
+  [compaction extension](../../extensions/core/context/durable-compaction.ts)
+  manages context summaries.
 
-[host/open.ts](host/open.ts) opens a Harness on demand or for recovery. Pi owns
-the turn, tool calls and request boundaries; Recurse admits input and projects
-live state. Runs outlive HTTP requests. [host/clear.ts](host/clear.ts),
-[host/close.ts](host/close.ts) and [archive.ts](archive.ts) handle storage
-rotation, closing and retained history. SQLite work is off the event loop, in
-one lazy worker per database, so a busy database does not delay another.
-Connections to the same database share its worker; the last close stops it.
-Shutdown fences new page calls, drains admitted reads and waits for worker exit.
-Dead-worker replacement and failed open/close cleanup also wait for exit.
-A failed native close poisons the owner rather than releasing a live connection.
-Stores use WAL with exclusive locking: one native connection and transaction
-queue serve the store's logical handles, keeping the WAL index in heap instead
-of a shared-memory file. Search projections use that same worker connection.
+## Storage files
+
+SQLite work is off the event loop, in one lazy worker per database, so a busy
+database does not delay another. Connections to the same database share its
+worker; the last close stops it. Shutdown fences new page calls, drains
+admitted reads and waits for worker exit. Dead-worker replacement and failed
+open/close cleanup also wait for exit. A failed native close poisons the owner
+rather than releasing a live connection. Stores use WAL with exclusive locking:
+one native connection and transaction queue serve the store's logical handles,
+keeping the WAL index in heap instead of a shared-memory file. Search
+projections use that same worker connection.
+
 Store rotation waits for admitted, bounded storage-page calls to close their
 connections, logging each holder and the elapsed wait; it never leases an idle
 view or waits for a client to consume output. Search admission stays fenced
@@ -39,148 +55,87 @@ The final retirement rename stays fenced even for service conversations and
 stores without an archive key; skipping archival never skips reader draining.
 Retirement runs in the descriptor-pinned trash Worker, and its completion stays
 inside the storage fence. Import staging and promotion cleanup await it too.
+Retained stores move their search sidecar with SQLite files after final sync;
+search service cleanup finishes before the archive index closes.
+
 Read-only handles reject writes. Cold live views and search use a writable
 exclusive owner with a logical read-only guard, so page reads avoid lock RPCs
 before a Harness opens. Every logical reader shares an existing owner. Cold
 archived stores, explicit native-read-only requests and unwritable live stores
 may use native read-only connections only without an open EXCLUSIVE owner.
 External direct SQLite readers and backup tools must wait for every connection
-to close before opening or moving a store. WAL/NORMAL retains process-crash durability; power loss can lose the latest
-commit. Checkpoint/close refreshes an already-current search projection's source
-cookie after the connection closes; unknown database replacements still require
-verification. Native read-only connections do not change journal settings or
-checkpoint on close.
-History for an unopened idle conversation uses a page-scoped, read-only Pi
-storage and document reader, without creating tools, loading the agent
-environment or recovering tasks. A ready Harness serves live history as before.
-Missing stores, unfinished runs, queued input, pending clears and older schemas
-use the normal open; sends still open and
-recover the Harness before admitting work. File collections resolve without
-loading the tool environment. The `durable_view_storage` log records cold
-history reads; `durable_open` records full runtime initialization.
-Focus-admission waits have their own `focus_wait_ms` field instead of inflating
-the yielding phase. The same `durable_open` line splits root wall time into
-`root_conversation_ms`, `root_snapshot_ms`, `root_mcp_ms`, `root_import_ms` and
-`root_report_ms`. These include async waits, not just main-thread execution;
-there is no additional polling or log line. Slow opens also report storage connection-queue, worker
-dispatch/startup, execution and reply-delivery durations; these contain no SQL.
-The native SQLite and migration timings overlap those transport measurements.
-SQLite remains at schema version 2 in Pi 1.5; opening a 1.4 store alone does
-not change its schema. Reading `pi.live` migrates its value from version 1 to
-version 3, and its next write stores version 3. New generation tasks use version
-2 and tool tasks version 3. Older Pi cannot resume these newer document/task
-versions; revive imports migrate only their staged copy.
-When crashes cut a task off Pi's restart limit times in a row, Pi ends it.
-An interrupted model request consumes its retry budget and can end earlier.
-Recurse adds a visible error row for interrupted or restart-limited replies and
-compactions, without aborting or retrying the tasks.
-The focused view follows bounded conversation watches for immediate progress and
-stored commits for history; listeners are removed on disconnect and do not read the
-session in observer callbacks. Root-store commit publications also enqueue derived
-message-search appends outside the reply path. Retained stores move their search
-sidecar with SQLite files after final sync; search service cleanup finishes before
-the archive index closes.
-
-A settled subagent run is reported to its parent. A report is held while the
-child or a local descendant works or owes a report; when holders stop, held
-reports are rechecked. Every undelivered settled run keeps its own report and
-stable delivery key, in submission order; a later acknowledgment never replaces
-an earlier result. Inputs placed by the same task remain one run, with their
-original trigger and received-message provenance. The cursor checkpoints each
-run only after delivery or drop, so a retry does not replay an admitted earlier
-run. Earlier preserved reports do not emit finish notifications; only the final
-report does. Reads use 100-submission pages and retain one run at a time; each pass
-checkpoints at most 32 runs before continuing. Pending-input queries inspect
-only queued or placed submissions, not settled history. Final text and error
-excerpts are capped at 24,000 characters each and point to the child's full
-transcript and Durable entry when shortened. A run's received request IDs remain
-intact for provenance counts.
-Its tiny latest-only document stores a complete snapshot on each advance, so
-opening it does not replay all earlier cursor updates. Generation and delivery
-position keep the same format. An existing delta chain is discarded on its next advance;
-there is no per-open migration or historical scan.
+to close before opening or moving a store. WAL/NORMAL retains process-crash
+durability; power loss can lose the latest commit. Checkpoint/close refreshes
+an already-current search projection's source cookie after the connection
+closes; unknown database replacements still require verification. Native
+read-only connections do not change journal settings or checkpoint on close.
 
 ## Prompts and context
 
 Prompt resources and Recurse sections form the model's system context.
-Tool instructions resolve asynchronously before the detached snapshot is rendered.
-The host reads each requesting conversation's effective safety-review setting
-from its Durable document at every request boundary and includes it in the
-runtime section. Neither parent settings, conversation metadata nor tool
-environment values determine that status. Turning review off removes per-action
-review and instructs the assistant not to ask routine permission questions in that
-conversation. Both the toggle notice and persistent context direct it to edit,
-run commands and tests, and make reasonable implementation choices to complete
-the requested work without asking whether to continue. Questions remain appropriate
-for genuinely blocking missing information, actions outside the requested scope,
-or explicit approval requirements. This does not expand task scope, override prior
-denials or explicit approval requirements, or disable a child's review. The
-no-routine-permission behavior is model guidance, not a filter that suppresses
-assistant messages. Tool review enforcement and authenticated toggle ownership
-are unchanged.
-Changes are applied at request boundaries, and
-[request_capture.ts](request_capture.ts) records the exact request for the
-inspector. One lazy host-owned Worker serializes captured requests, including
-images, off the main thread. Posting a request detaches its snapshot before the
-provider can mutate it; inspection and idle persistence await its exact JSON.
-Only options are JSON-normalized on the main thread to omit callbacks, including
-nested telemetry callbacks; AbortSignal stays excluded. Credential overrides are
-refused before posting. Worker failures surface as errors, never stale captures;
-shutdown drains captures before terminating the thread. The
-`request_capture_snapshot` span measures the main-thread handoff, not encoding.
-Registry tool wrappers shorten Pi-owned model-facing descriptions;
-Pi's parameter schemas and execution stay unchanged. Pi wrappers put native
-codemode usage in the tool description and list only non-deferred script-only
-tool names in the codemode section, without schemas. Discovery is unchanged. Message provenance is separate from user text
+[Skill discovery](../../coding_backend/skills.ts) supplies Pi's default and
+Agent Skills locations to both autocomplete and each fresh request, including
+subagents. Names, full descriptions and file paths are advertised; skill bodies
+are read on demand. Resource reads do not reuse the tree's skill-context cache.
+Tool instructions resolve asynchronously before the detached snapshot is
+rendered. Message provenance is separate from user text
 ([../runtime/prompt_stamp.ts](../runtime/prompt_stamp.ts)).
-[models.ts](models.ts) and [model_selection.ts](model_selection.ts) resolve
-models; Settings owns credentials. The shared
-[supplemental catalog](../../pi_supplemental_models.ts) adds Mythos 5.2 only when
-Pi has Fable 5.2 metadata but no Mythos entry. It uses Fable's documented matching
-specifications without granting fallback-model permissions. Both Durable and the
-Settings worker apply this view after catalog refreshes; upstream Mythos metadata
-wins automatically. Pi 1.5.2 supplies the Anthropic client version required by
-these models. Pi's credential store defers its first read
-until an asynchronous auth operation. Credential and stored-catalog revision
-checks, locked reads and writes use asynchronous filesystem calls, preserving
-Pi's cross-process locking and external Settings-update visibility. The
-[cache-warming extension](../../extensions/extra/cache-warm/README.md) replays
-the last captured main-model request only while live work remains. Replay
-usage is persisted without changing model context.
-`follow.ts` keeps the latest committed assistant usage in its live row for API
-status, clearing it on compaction or close. Status uses the UI's shared occupancy
-projection without opening storage; cold or reopened-but-unsampled agents report
-unknown usage.
+
+The runtime section states whether this conversation's tools skip safety
+review now, read at every request boundary with the same document-and-record
+pairing as the tool gate; parent settings and metadata alone never decide it.
+With review off, the toggle notice and this section tell the assistant not to
+ask routine permission questions. That is model guidance: it does not widen the
+task, override earlier denials or approval requirements, or change a child's
+review, and tool review enforcement is unchanged.
+
+The [supplemental catalog](../../pi_supplemental_models.ts) lists Mythos 5.2
+and GPT-6.3 Astra under their source model's metadata and request path while
+Pi's catalog lacks them, in both the conversation and trusted catalogs, so
+Settings and safety review accept them. An entry from Pi replaces the copy.
+
+Each settled subagent run keeps its own [report](report.ts) and delivery key,
+in submission order, so a later run never replaces an earlier undelivered
+result. Only the last report of a pass sends the finish notification.
+
+[request_capture.ts](request_capture.ts) snapshots before provider mutation.
+One lazy host Worker encodes context and images off-loop. Captures exclude
+callbacks, AbortSignal, credential overrides, transport headers and
+credential-bearing model metadata. Inspection and idle files await exact JSON;
+failures reject inspection instead of serving stale data. Shutdown drains the
+worker. The capture snapshot timing measures the handoff, not encoding. Safety
+reviews keep separate latest request/reply snapshots for operator inspection
+using the same worker and idle files. They never feed cache warming; failures
+log only the conversation id and never change verdicts. Side deletion drops
+captures.
+
+The [cache-warming extension](../../extensions/extra/cache-warm/README.md)
+replays the last captured main-model request while live work remains, and can
+compact long idle contexts before cache expiry.
+
+## Compaction
 
 Compaction summarizes older context without deleting stored history. Signed-in
 ChatGPT (Codex) models always use encrypted server compaction. Model/account
-changes and rejected items trigger a lazy readable summary from retained history;
-failed compaction calls use the normal readable-summary path. Other providers
-continue to use readable summaries.
+changes and rejected items trigger a lazy readable summary from retained
+history; failed compaction calls use the normal readable-summary path. Other
+providers continue to use readable summaries.
 [refusals.ts](refusals.ts) excludes refused runs from later model requests
-while retaining them in history. If a crash interrupts the refusal commit,
-the next request restores the uncommitted omission before request transforms. Codemode and MCP tools use the same safety
-policy as direct tool calls.
+while retaining them in history. If a crash interrupts the refusal commit, the
+next request restores the uncommitted omission before request transforms.
+Codemode and MCP tools use the same safety policy as direct tool calls.
 
 ## Side conversations
 
 A side conversation is a read-only fork in its parent's Harness, with its own
 agent record and live projection. Its tools are guarded even for nested calls;
 only an explicit, reviewed return can send instructions to the parent.
-Promotion copies an idle fork into a child conversation, preserving model content
-except for remapped internal server-compaction history boundaries. Promoted
-server-only markers use the lazy readable-summary fallback because encrypted
-checkpoint documents are not copied. See [side_conversations.ts](side_conversations.ts),
-[follow.ts](follow.ts) and [promotion.ts](promotion.ts).
-
-## Open diagnostics
-
-[host/open.ts](host/open.ts) keeps the existing `durable_open` wall costs and
-tracks phases for [stall diagnostics](../../observability/README.md).
-`event_loop_stall` reports `phases=cid:phase:812ms` for phases overlapping its
-sample window, including phases that just finished. These are wall intervals,
-including awaits and admission waits, not CPU causes. Successful and failed
-opens release their live phase scope in `finally`.
+Promotion copies an idle fork into a child conversation, preserving model
+content except for remapped internal server-compaction history boundaries.
+Promoted server-only markers use the lazy readable-summary fallback because
+encrypted checkpoint documents are not copied. See
+[side_conversations.ts](side_conversations.ts), [follow.ts](follow.ts) and
+[promotion](host/promotion.ts).
 
 ## Rules for changes
 
@@ -191,3 +146,8 @@ opens release their live phase scope in `finally`.
   best effort and never block fresh input.
 - Summary requests never replace the captured turn request. Persisted entry
   kinds keep their names across upgrades.
+- Recurse adds visible error rows for interrupted replies and compactions; it
+  never aborts or retries Pi tasks.
+- The activity marker is a keepalive hint; recovery reads storage, never the
+  marker.
+- Pi Durable storage stays on the server's private disk.

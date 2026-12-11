@@ -8,6 +8,7 @@
 // Managed entry writes holders; cleanup requires complete membership.
 // Dependency preparation and lifecycle utilities remain dependency-free.
 // The server subprocess only claims holders; CLI sweeps own cleanup.
+import { findGit, gitMissing } from "../src/git_available";
 import {
   appendFileSync,
   closeSync,
@@ -34,6 +35,11 @@ import {
 } from "node:path";
 import { URL as NodeURL, fileURLToPath } from "node:url";
 import { toolHelp } from "./_help.ts";
+import {
+  findEnvironmentServer,
+  worktreesUnavailable,
+  worktreeRefusal,
+} from "../src/auth/agent_token";
 import { retire, sweep } from "../src/utils/trash.ts";
 import {
   dependencyPaths,
@@ -54,7 +60,7 @@ const RESERVED = new Set([
   ".markers",
 ]);
 
-export interface Root {
+interface Root {
   dataDir: string;
   worktrees: string;
   markers: string;
@@ -69,7 +75,7 @@ export interface MembershipConfig {
   timeout: number;
 }
 
-export type MembershipSnapshot = [
+type MembershipSnapshot = [
   number,
   Set<string> | typeof UNKNOWN,
   boolean,
@@ -171,7 +177,7 @@ export function rootFromEnv(explicit?: string | null): Root {
 }
 
 /** Return the current agent identifier, if supplied. */
-export function selfId(): string | null {
+function selfId(): string | null {
   return process.env.RECURSE_AGENT_ID ?? null;
 }
 
@@ -241,7 +247,12 @@ function writeRecord(
 }
 
 /** Remove one agent's worktree holder; an absent holder is already removed. */
-export function removeHolder(root: Root, name: string, cid: string): boolean {
+export function removeHolder(
+  root: Root,
+  name: string,
+  cid: string,
+  stamp?: number,
+): boolean {
   const record = markerRecord(root, name);
   if (record === null) return false;
   const holders = Object.assign(
@@ -249,6 +260,8 @@ export function removeHolder(root: Root, name: string, cid: string): boolean {
     asRecord(record.holders) ?? {},
   );
   if (!Object.hasOwn(holders, cid)) return true;
+  // Invariant: a stamped release removes only the hold that wrote that stamp.
+  if (stamp !== undefined && holders[cid] !== stamp) return true;
   delete holders[cid];
   try {
     const creating = asRecord(record.creating);
@@ -376,6 +389,25 @@ export function resolveWorktreeSource(source: string): string {
   return resolved;
 }
 
+// Git keeps a worktree's link in its source's Git directory, so a source
+// inside the replaceable install checkout would orphan the worktree.
+function fromInstallCheckout(source: string): boolean {
+  const install = process.env.RECURSE_SRC;
+  const common = git(
+    ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    source,
+    10_000,
+  );
+  if (!install || common === null || common.returncode !== 0) return false;
+  try {
+    const root = strictRealpath(install);
+    const dir = strictRealpath(common.stdout.trim());
+    return dir === root || isWithin(root, dir);
+  } catch {
+    return false;
+  }
+}
+
 // Refresh remote-tracking refs before resolving explicit start points.
 function worktreeCommit(source: string, ref: string): string {
   const symbolic = git(
@@ -432,6 +464,10 @@ export async function ensureNamedWorktree(
   } catch {
     return null;
   }
+  if (fromInstallCheckout(origin))
+    throw new Error(
+      `Recurse's install checkout ($RECURSE_SRC) is replaced on update, which breaks worktrees made from it; run from ${root.repoDir} or a worktree made from it.`,
+    );
   const checkout = join(root.worktrees, name);
   if (
     exists(checkout) ||
@@ -540,7 +576,7 @@ async function migrateLegacy(root: Root): Promise<void> {
 }
 
 // Read membership from env or the published server file.
-export function membershipFromEnv(root: Root): MembershipConfig | null {
+function membershipFromEnv(root: Root): MembershipConfig | null {
   const baseUrl = process.env.WORKTREE_MEMBERSHIP_URL;
   const token = process.env.WORKTREE_MEMBERSHIP_TOKEN;
   if (baseUrl && token) {
@@ -551,6 +587,29 @@ export function membershipFromEnv(root: Root): MembershipConfig | null {
       timeout: 10,
     };
   }
+  // On an environment, the agent's own token and the environment's loopback port.
+  const environment = process.env.RECURSE_AGENT_ID
+    ? findEnvironmentServer(
+        process.env.RECURSE_AGENT_ID,
+        // Compatibility: environments set up before the rename set only the old name.
+        process.env.RECURSE_ENVIRONMENT_AGENT_DIR ??
+          process.env.RECURSE_MACHINE_AGENT_DIR,
+        (path) => {
+          try {
+            return readFileSync(path, "utf8");
+          } catch {
+            return null;
+          }
+        },
+      )
+    : null;
+  if (environment)
+    return {
+      baseUrl: `http://127.0.0.1:${environment.port}`,
+      token: environment.token,
+      endpoint: "/api/subagent-tool/conversations",
+      timeout: 10,
+    };
   try {
     const published = JSON.parse(
       readFileSync(join(root.dataDir, "server.json"), "utf8"),
@@ -634,6 +693,24 @@ export async function getLiveAgentIds(
   } catch {
     return [observedAt, UNKNOWN, false];
   }
+  return snapshotOf(payload, observedAt);
+}
+
+/** The membership a server wrote to `path` (its environment's sweep); unknown
+ * when unreadable. Same shape as the endpoint's reply, plus observed_at. */
+function snapshotFromFile(path: string): MembershipSnapshot {
+  try {
+    const payload = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    const observedAt = asRecord(payload)?.observed_at;
+    if (typeof observedAt !== "number" || !Number.isFinite(observedAt))
+      return [Date.now() / 1000, UNKNOWN, false];
+    return snapshotOf(payload, observedAt);
+  } catch {
+    return [Date.now() / 1000, UNKNOWN, false];
+  }
+}
+
+function snapshotOf(payload: unknown, observedAt: number): MembershipSnapshot {
   const snapshot = asRecord(payload);
   if (
     snapshot === null ||
@@ -749,6 +826,7 @@ export async function addHolder(
   root: Root,
   path: string,
   cid: string,
+  stamp = Date.now() / 1000,
 ): Promise<string> {
   return withCleanerLock(
     root,
@@ -774,7 +852,7 @@ export async function addHolder(
       writeRecord(
         root,
         name,
-        { ...asRecord(record.holders), [cid]: Date.now() / 1000 },
+        { ...asRecord(record.holders), [cid]: stamp },
         asRecord(record.creating)?.cid === cid ? undefined : record.creating,
       );
       return "held";
@@ -987,7 +1065,7 @@ function sweepLog(root: Root, message: string): void {
 }
 
 /** Retire, then reclaim incrementally; ignore duplicate sweep commands. */
-export async function sweepOnce(
+async function sweepOnce(
   root: Root,
   retired?: (result: string) => void,
 ): Promise<string> {
@@ -996,6 +1074,8 @@ export async function sweepOnce(
     const outcome = await withCleanerLock(
       root,
       async () => {
+        // An environment's server supplies membership once; one pass, no relaunch.
+        const given = process.env.WORKTREE_MEMBERSHIP_FILE;
         const pidPath = join(root.markers, ".sweeper.pid");
         writeFileSync(pidPath, String(process.pid));
         sweepLog(root, `started ${process.pid}`);
@@ -1003,10 +1083,12 @@ export async function sweepOnce(
         try {
           for (;;) {
             if (!isDirectory(root.dataDir)) return "root-gone";
-            const membership = membershipFromEnv(root);
-            const snapshot: MembershipSnapshot = membership
-              ? await getLiveAgentIds(membership)
-              : [Date.now() / 1000, UNKNOWN, false];
+            const membership = given ? null : membershipFromEnv(root);
+            const snapshot: MembershipSnapshot = given
+              ? snapshotFromFile(given)
+              : membership
+                ? await getLiveAgentIds(membership)
+                : [Date.now() / 1000, UNKNOWN, false];
             const requests = pendingReaps(root);
             const released = new Set(
               requests.filter(
@@ -1054,7 +1136,7 @@ export async function sweepOnce(
                 root,
                 "local dependency trash remains; next sweep retries",
               );
-            if (pendingReaps(root).length === 0) return result;
+            if (given || pendingReaps(root).length === 0) return result;
             await Bun.sleep(1000);
           }
         } finally {
@@ -1065,7 +1147,11 @@ export async function sweepOnce(
       0,
       ".sweeper.lock",
     );
-    if (isDirectory(root.dataDir) && pendingReaps(root).length)
+    if (
+      !process.env.WORKTREE_MEMBERSHIP_FILE &&
+      isDirectory(root.dataDir) &&
+      pendingReaps(root).length
+    )
       startSweep(root);
     return outcome;
   } catch (error) {
@@ -1097,7 +1183,7 @@ function printHelp(): void {
 
 function printEnterHelp(): void {
   process.stdout.write(
-    `usage: worktree.py enter [-h] [--source dir] name\n\npositional arguments:\n  name          unique directory label\n\noptions:\n  -h, --help    show this help message and exit\n  --source dir  create from this checkout\n`,
+    `usage: worktree.py enter [-h] [--source dir] name\n\npositional arguments:\n  name          unique directory label\n\noptions:\n  -h, --help    show this help message and exit\n  --source dir  create from this checkout (default: cwd; never\n                $RECURSE_SRC, which updates replace)\n`,
   );
 }
 
@@ -1232,6 +1318,11 @@ async function runEnter(args: EnterArgs): Promise<number> {
     process.stderr.write("RECURSE_AGENT_ID is not set (or pass --agent).\n");
     return 1;
   }
+  const away = worktreesUnavailable(process.env);
+  if (away !== null) {
+    process.stderr.write(`${worktreeRefusal(away)}\n`);
+    return 1;
+  }
   const root = rootFromEnv(args.root);
   let source: string;
   try {
@@ -1252,9 +1343,14 @@ async function runEnter(args: EnterArgs): Promise<number> {
       startSweep(root);
     }
   } else {
-    path = await ensureNamedWorktree(root, cid, args.name, process.cwd(), {
-      source,
-    });
+    try {
+      path = await ensureNamedWorktree(root, cid, args.name, process.cwd(), {
+        source,
+      });
+    } catch (error) {
+      process.stderr.write(`${exceptionText(error)}\n`);
+      return 1;
+    }
   }
   if (path === null) {
     process.stderr.write("Could not create that worktree; try another name.\n");
@@ -1267,7 +1363,7 @@ async function runEnter(args: EnterArgs): Promise<number> {
 }
 
 /** Run the CLI, allowing module imports to be used without side effects. */
-export async function main(args = process.argv.slice(2)): Promise<number> {
+async function main(args = process.argv.slice(2)): Promise<number> {
   let parsed: EnterArgs | { sweepRoot: string | null } | "help" | "enter-help";
   try {
     parsed = parseArgs(args);
@@ -1291,6 +1387,10 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
     );
     process.stdout.write(`${result}\n`);
     return 0;
+  }
+  if ((await findGit()) === null) {
+    process.stderr.write(`${gitMissing("worktrees")}\n`);
+    return 1;
   }
   return runEnter(parsed);
 }

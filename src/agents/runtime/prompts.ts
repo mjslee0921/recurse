@@ -1,11 +1,12 @@
 // Stable foreword plus mutable Recurse sections at authenticated turn boundary.
 // Durable owns live capture; legacy readers remain bounded and O_NOFOLLOW.
 // Prompt tree/queue/collection inputs are detached snapshots from callers.
+import type { TurnPrompt } from "../../shared/inspector_types";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
-import { escapeReminderMarkers, wrapSystemReminder } from "../../reminder_text";
+import { escapeReminderMarkers, notice } from "../../reminder_text";
 import {
   normalizePiUsage,
   providerUsage,
@@ -25,17 +26,27 @@ import { escapeOriginMarkers, formatHiddenMessages } from "./prompt_stamp";
 import { uploadDiskPaths } from "./attachments/published";
 
 export type Conv = Record<string, unknown>;
-export const DIGEST_MAX_CHILDREN = 100;
-export const CAPTURED_PROMPT_VERSION = 1;
-export const CAPTURED_PROMPT_MAX_BYTES = 8 * 1024 * 1024;
-export const INSPECT_ENTRY_BYTES = 64 << 10;
+const DIGEST_MAX_CHILDREN = 100;
+const CAPTURED_PROMPT_VERSION = 1;
+const CAPTURED_PROMPT_MAX_BYTES = 8 * 1024 * 1024;
+const INSPECT_ENTRY_BYTES = 64 << 10;
+
+export interface EnvironmentContext {
+  /** The agent's current environment; the context exists only with several. */
+  current: string;
+  labels: string[];
+  /** The environment holding Recurse data (memories, Artifacts, shell logs). */
+  home: string;
+  /** The working directory on the current environment, when it is not local. */
+  cwd?: string;
+}
 
 export interface DigestInputs {
   convs: Conv[];
   live: Record<string, { queued: number }>;
 }
 
-export interface CollectionSnapshot {
+interface CollectionSnapshot {
   collection: string;
   owner: string;
 }
@@ -58,6 +69,8 @@ export interface PromptsDeps {
   chatSettings(model: string | null): [model: string, effort: string];
   /** Memory snapshot + render for one conversation id. */
   memoryPrompt(cid: string): Promise<string>;
+  /** Remote home's data folder (null: never connected); undefined: local. */
+  homeDataDir?(): string | null | undefined;
   boundSessionFile(
     sessionId: unknown,
     recordedFile: unknown,
@@ -158,9 +171,12 @@ export class Prompts {
 
 - Prefer chdir and relative paths
 - For searching, use the built-in \`grep\`/\`find\` tools; use \`rg\` when bash is required, not \`grep\`
-- Read files with \`read\`, not cat/sed; use offset/limit around search hits, but read known external paths directly.
+- Read files with \`read\`, not cat/sed/python; use offset/limit around search hits, but read known external paths directly.
+- Batch independent reads/searches: several calls in one message, or one codemode script to loop or filter.
 - Combine a file's changes in one edit call; keep oldText regions minimal and unique. Use write only for new files or complete rewrites.
 - Share generated files with the native \`publish\` tool.
+- For secrets, ask the operator to save them in a NEW file you name (e.g. .env), outside instruction/Markdown files (never AGENTS.md, README.md, CLAUDE.md or *.md prompt imports).
+- Reference that file by path in commands (e.g. load it as environment), never read or print its contents; long-lived model-provider login credentials belong in Settings.
 - For diagrams use \`\`\`mermaid fences; for math use \\(...\\) inline and \\[...\\] display math.
 - Write replies, progress updates, agent messages and PRs in plain English sentences with normal word spacing and punctuation. Never compress prose into joined words, slash-heavy shorthand or unexplained abbreviations, even to save tokens.
 - Lead with the result and what it means. Explain necessary technical terms; keep exact paths and identifiers separate from the explanation and include them only when useful for action or evidence.
@@ -193,17 +209,34 @@ Only with operator authorization, edit \`$PI_CODING_AGENT_DIR/pi-safety.md\` to 
 
   buildContextBlock(conv: Conv): string {
     const cid = conv.id;
+    const home = this.deps.homeDataDir?.();
+    const dataDir = home ?? this.deps.dataDir;
     return [
       "# Agent context",
-      `- Full history, including compacted parts: use the native read tool on \`${join(this.deps.dataDir, "conversations", String(cid), "durable", "transcript.txt")}\` (offset and limit are line numbers). Earlier cleared histories: \`${join(this.deps.dataDir, "agent-archive", `${String(cid)}.clear-*`, "transcript.txt")}\`.`,
+      home === null
+        ? "- Full history: kept in the default environment, which has not connected yet."
+        : `- Full history, including compacted parts: use the native read tool on \`${join(dataDir, "conversations", String(cid), "durable", "transcript.txt")}\` (offset and limit are line numbers). Earlier cleared histories: \`${join(dataDir, "agent-archive", `${String(cid)}.clear-*`, "transcript.txt")}\`.`,
       "- Put disposable files in $RECURSE_AGENT_TMPDIR, your scratch space, cleared when the agent is deleted; TMPDIR/TMP/TEMP is fast local scratch that a restart may clear. Keep durable work in your worktree or memory.",
       `- Your agent id ($RECURSE_AGENT_ID): ${String(cid)}`,
     ].join("\n");
   }
 
-  runtimeContextBlock(conv: Conv, workdir?: string | null): string {
-    const wd = workdir ?? this.deps.effectiveWorkdir(conv);
-    const lines = ["## Runtime context", `- Working directory: ${wd}`];
+  runtimeContextBlock(
+    conv: Conv,
+    workdir?: string | null,
+    environment?: EnvironmentContext,
+  ): string {
+    const wd = environment?.cwd ?? workdir ?? this.deps.effectiveWorkdir(conv);
+    const lines = ["## Runtime context"];
+    if (environment !== undefined) {
+      const others = environment.labels.filter(
+        (label) => label !== environment.current,
+      );
+      lines.push(
+        `- Environment (where tools run): ${environment.current} (others: ${others.join(", ")}). Tools take environment: "<label>"; \`subagent.ts create --environment <label>\` places a child there. Memories and Artifacts are on ${environment.home}; use environment: "${environment.home}" for them.`,
+      );
+    }
+    lines.push(`- Working directory: ${wd}`);
     const effort = this.deps.conversationEffortLine(conv);
     if (effort !== null) lines.push(`- ${effort}`);
     if (truthy(conv.parent)) {
@@ -366,11 +399,7 @@ Only with operator authorization, edit \`$PI_CODING_AGENT_DIR/pi-safety.md\` to 
       roots.sort((a, b) => updated(b) - updated(a));
       emit(roots, 0);
     }
-    lines.push(
-      wrapSystemReminder(
-        "Reap finished/stale agents you no longer need; do not stop work you were not asked to, including operator-started agents.",
-      ),
-    );
+    lines.push(notice("agent-tree"));
     return lines.join("\n");
   }
 
@@ -667,7 +696,7 @@ Only with operator authorization, edit \`$PI_CODING_AGENT_DIR/pi-safety.md\` to 
     snap: CollectionSnapshot | null;
     maxSessionBytes: number;
     liveContextMessages?: unknown;
-  }): Promise<Record<string, unknown> | null> {
+  }): Promise<TurnPrompt | null> {
     const { conv } = input;
     const path = await this.deps.boundSessionFile(
       input.sessionId,

@@ -8,10 +8,15 @@ import type { FffFlags } from "./fff_tools.ts";
 import type { FffWorker } from "./fff_worker.ts";
 import { adaptPiTool } from "./pi_tool_adapter.ts";
 
-export interface FffOptions {
+interface FffOptions {
   worker: FffWorker;
   cwd: string;
   flags: FffFlags;
+  owner?: string;
+  /** Wraps streamed search output so the host can mask a credential. */
+  streamMask?: (
+    emit: (text: string) => void,
+  ) => Promise<(chunk: string) => void>;
 }
 
 export async function createFff(options: FffOptions) {
@@ -19,6 +24,8 @@ export async function createFff(options: FffOptions) {
     options.worker,
     options.cwd,
     options.flags,
+    options.owner,
+    options.streamMask,
   );
   return { ...bundle, extensions: [bundle.extension] };
 }
@@ -27,13 +34,17 @@ export async function createFffExtension(
   worker: FffWorker,
   cwd: string,
   flags: FffFlags = {},
+  owner?: string,
+  streamMask?: (
+    emit: (text: string) => void,
+  ) => Promise<(chunk: string) => void>,
 ) {
-  const bundle = await worker.open(cwd, flags);
+  const bundle = await worker.open(cwd, flags, owner);
   return {
     ...bundle,
     extension: defineExtension({
       name: "recurse-search",
-      tools: bundle.definitions.map(adaptPiTool),
+      tools: bundle.definitions.map((tool) => adaptPiTool(tool, streamMask)),
       hooks: [
         hook(ToolTask, {
           afterTool(call, result) {

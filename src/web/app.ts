@@ -1,27 +1,44 @@
 // Compose Config/instance/routes/auth without listening or starting work.
 // Gate mutations/tree/views until projection readiness (503/retry).
 // Runtime shutdown runs beside HTTP drain; maintenance is best-effort.
-// See README.md for the separate Tailscale Serve login listener.
 
 import { join } from "node:path";
 import { readFile } from "node:fs/promises";
+import { FffWorker } from "../extensions/extra/fff/fff_worker";
+import { diskSpace, setUploadHome } from "../agents/runtime/attachments";
+import { scopedRefusal } from "./deliver_message";
+import { registerExplorerRoutes } from "./explorer";
+import { RemoteExplorer } from "./explorer_remote";
+import { RemoteGitPlace } from "../workdir_git_remote";
+import { registerEnvironmentRoutes } from "./environments";
+import {
+  ConfiguredEnvironments,
+  LOCAL_ENVIRONMENT,
+  MAX_HTTP_BODY,
+} from "../environments";
 
 import { buildInstance, type Instance } from "../agents/instance";
 import type { TranscriptQuery } from "../agents/durable/transcript";
-import { activeRunId } from "../agents/conversation_store";
-import { fenced, cleanupRetiredToolDetails } from "../agents/mutation_guard";
+import { HOME_AGENT } from "../agents/durable/host";
+import { activeRunId } from "../agents/storage";
+import { fenced, cleanupRetiredToolDetails } from "../agents/lifecycle";
 import * as artifacts from "../artifacts";
 import { ArtifactRevisions } from "../artifacts/revisions";
 import { MuseAuth } from "../auth/muse";
 import { HTTP_TIMEOUT_MS, USER_AGENT } from "../auth/oauth";
 import { ProviderSnapshot } from "../auth/provider_snapshot";
+import { ApiKeys, ProxyJwtVerifier, ShareLinks } from "../auth";
 import { BackendKeys } from "../auth/backend_keys";
+import { registerApiKeyRoutes } from "./api_keys";
+import { registerShareLinkRoutes } from "./share_links";
 import { registerBackendKeyRoutes } from "./backend_keys";
 import { ServiceAuth } from "../auth/service";
 import { OperatorAuth } from "../auth/session";
+import { defaultIconUrl } from "../branding";
 import { CHECKOUT_ROOT } from "../build_dir";
 import { piAgentDir, resolveRoots, preparePiAgentDir } from "../local_roots";
 import { Config, SETTINGS_RECHECK_MS } from "../config";
+import { findGit, GIT_TARGET, GitMissing } from "../git_available";
 import { prepareGitIdentity } from "../git_identity";
 import {
   ERROR,
@@ -35,13 +52,9 @@ import {
   type LogSink,
   type RuntimeLogRecord,
 } from "../observability/runtime_logging";
-import {
-  composeApp,
-  startServer,
-  tailscaleSocket,
-  type RunningServer,
-} from "../server";
+import { composeApp, startServer, type RunningServer } from "../server";
 import { LoopLag } from "../observability/loop_lag";
+import { slowSpan } from "../observability/slow-span";
 import * as startupMetrics from "../observability/startup_metrics";
 import { readRelease } from "../release";
 import { RecurseUpdates } from "../recurse_update";
@@ -49,37 +62,50 @@ import { retireDetached } from "../tool_details";
 import { registerSideRoutes } from "./side_conversations";
 import { registerTagRoutes } from "./tags";
 import { registerSidebarScriptRoutes } from "./sidebar_script";
-import { agentContext } from "./api_v1/context";
+import { agentContext } from "../agents/runtime";
 import { registerApiV1 } from "./api_v1/routes";
 import { compactConversation } from "./compact";
-import { CreateSlots, registerConversationRoutes } from "./conversations";
+import { readableBy, requireActReach } from "./permission_checks";
+import { registerConversationChangesRoutes } from "./conversation_changes";
+import { registerConversationRoutes } from "./conversations";
 import {
-  finishArtifactDeletion,
-  registerFileRoutes,
-  type FilesRoutesDeps,
-} from "./files";
+  CreateSlots,
+  registerServiceConversationRoutes,
+} from "./service_conversations";
+import { registerFileRoutes, type FilesRoutesDeps } from "./files";
 import { registerLoginRoutes } from "./login";
+import { registerTwoFactorRoutes } from "./two_factor";
 import { registerUiTiming } from "./ui_timing";
 import { registerMessageSearch } from "./message_search";
-import { backfillMessageSearch } from "../search/backfill";
+import { backfillMessageSearch } from "../search";
 import {
   LoginThrottle,
   loopbackAuthenticated,
   publishLoopbackToken,
   requestAuth,
 } from "./request_auth";
-import { HttpError, Router, type Handler } from "./router";
+import {
+  HttpError,
+  jsonResponse,
+  Router,
+  unquote,
+  type Exchange,
+  type Handler,
+} from "./router";
 import { registerSettingsRoutes } from "./settings";
 import { registerNotificationRoutes } from "./notifications";
+import { registerHooksRoutes } from "./hooks_settings";
+import { registerPermissionsRoutes } from "./permissions_settings";
 import { registerSettingsSyncRoutes } from "./settings_sync";
 import { ConnectedBackends } from "../backends/connected";
-import { API_MAJOR, API_REVISION } from "./api_v1/schema";
+import { API_MAJOR, API_REVISION } from "../shared/api_v1_schema";
 import { HomeCallbacks } from "../backends/home_callbacks";
 import { registerBackendRoutes } from "./backends";
+import { AGENT_TOKEN_PREFIX, verifyAgentToken } from "../auth/agent_token";
 import { registerBackendProxy } from "./backend_proxy";
 import { registerRelayRoutes } from "./relay";
 import { RelayQueue } from "./relay_queue";
-import { listPiModels, PiModelUpdater } from "../pi_model_list";
+import { listPiModels, PiModelUpdater } from "../models";
 import { displayCommand } from "../pi_bg_shell";
 import {
   FrontendCache,
@@ -89,6 +115,7 @@ import {
 } from "./static";
 import { registerTreeEvents } from "./tree_events";
 import {
+  cliIndex,
   defaultTokenHex,
   deliverStop,
   withDurableStop,
@@ -118,12 +145,14 @@ export class WebLogSink implements LogSink {
   }
 }
 
-export interface AppOptions {
+interface AppOptions {
   /** The process environment. */
   readonly env: Env;
   /** Where web/index.html and web/dist live (default the checkout). */
   readonly sourceRoot?: string;
   readonly sink?: WebLogSink;
+  /** Epoch-seconds clock for operator authentication. */
+  readonly operatorNow?: () => number;
 }
 
 export interface App {
@@ -141,12 +170,9 @@ export interface App {
   readonly detached: Promise<void>[];
   /** Connections to remotes, for tests that shorten the idle period. */
   readonly connectedBackends: ConnectedBackends;
+  /** Relay confirmation deadlines, exposed for short real-path tests. */
+  readonly relayInbox: ReturnType<typeof registerRelayRoutes>;
 }
-
-type Mutate = <T>(
-  work: () => Promise<T>,
-  rollback?: () => Promise<void>,
-) => Promise<T>;
 
 export async function buildApp(options: AppOptions): Promise<App> {
   const sink = options.sink ?? new WebLogSink();
@@ -156,6 +182,8 @@ export async function buildApp(options: AppOptions): Promise<App> {
     authenticatedProviders: () => snapshot?.authenticatedProviders() ?? [],
     storedCustomProviders: () => snapshot?.storedCustomProviders() ?? [],
     settingsRecheckMs: SETTINGS_RECHECK_MS,
+    warn: (event, fields) =>
+      logEvent(logger("config", sink), WARNING, event, { fields }),
   });
   await config.refreshSettings();
   const paths = config.paths;
@@ -173,7 +201,7 @@ export async function buildApp(options: AppOptions): Promise<App> {
   );
   const muse = new MuseAuth({
     store: instance.oauth,
-    config,
+    models: config.models,
     env: options.env,
     userAgent: USER_AGENT,
     timeoutMs: HTTP_TIMEOUT_MS,
@@ -183,15 +211,27 @@ export async function buildApp(options: AppOptions): Promise<App> {
     codex: instance.codex,
     muse,
     openrouter: instance.openrouter,
-    customProviderNames: () => Object.keys(config.customModelProviders()),
+    customProviderNames: () =>
+      Object.keys(config.models.customModelProviders()),
     storedApiKey: (provider) => instance.oauth.storedApiKey(provider),
   });
   await snapshot.refresh();
 
   const web = logger("web", sink);
-  const { lease, conversations, lifecycle, nodes, reads, delivery } = instance;
-  const mutate: Mutate = (work, rollback) =>
-    lease.mutateExternalStorage(work, [], rollback ? { rollback } : {});
+  const {
+    lease,
+    conversations,
+    lifecycle,
+    nodes,
+    reads,
+    delivery,
+    deliverPlatformNote,
+    artifacts: artifactCtx,
+    removeArtifact,
+    serviceBindings,
+  } = instance;
+  const mutate = <T>(work: () => Promise<T>): Promise<T> =>
+    lease.mutateExternalStorage(work, []);
 
   const requireActionReady = (): void => {
     if (lifecycle.importFinal === false || !conversations.projectionReady())
@@ -223,9 +263,12 @@ export async function buildApp(options: AppOptions): Promise<App> {
 
   const operator = new OperatorAuth({
     authFile: join(paths.DATA_DIR, "auth.json"),
+    now: options.operatorNow,
     env: options.env,
     displayName: config.displayName,
     themesFile: paths.THEMES_FILE,
+    defaultIconUrl: async () =>
+      defaultIconUrl("favicon.svg", (await frontend.snapshot())[1]),
   });
   const loopbackToken = await publishLoopbackToken(
     paths.DATA_DIR,
@@ -234,17 +277,7 @@ export async function buildApp(options: AppOptions): Promise<App> {
   const loopback = (ex: Parameters<typeof loopbackAuthenticated>[0]) =>
     loopbackAuthenticated(ex, loopbackToken);
 
-  const artifactCtx: artifacts.ArtifactContext = {
-    artifactsDir: paths.ARTIFACTS_DIR,
-    trashDir: paths.TRASH_DIR,
-  };
   const artifactRevisions = new ArtifactRevisions(artifactCtx);
-  const deliverPlatformNote = (owner: string, text: string) =>
-    delivery.deliver(owner, text, {
-      start: false,
-      source: "platform",
-      origin: "platform",
-    });
   const durable = instance.durable;
   const transcript = async (cid: string, options: TranscriptQuery) =>
     durable.owns(conversations.load(cid, { withPending: false }))
@@ -283,6 +316,8 @@ export async function buildApp(options: AppOptions): Promise<App> {
   );
   const filesDeps: FilesRoutesDeps = {
     themesFile: config.paths.THEMES_FILE,
+    imageCwd: instance.imageCwd,
+    elsewhere: (cid) => durable.currentEnvironment(cid) !== LOCAL_ENVIRONMENT,
     requireActionReady,
     drafts: instance.drafts,
     files: {
@@ -297,20 +332,24 @@ export async function buildApp(options: AppOptions): Promise<App> {
     },
     nodes,
     artifacts: artifactCtx,
+    uploadSpace: () => diskSpace(paths.DATA_DIR),
     mutateExternalStorage: (work) => mutate(work),
     fenced: (work) => fenced(work),
-    deliverPlatformNote,
+    removeArtifact,
   };
 
   const router = new Router();
   registerUiTiming(router, web);
   const backendKeys = new BackendKeys(paths.DATA_DIR);
+  const apiKeys = new ApiKeys(paths.DATA_DIR);
+  const shareLinks = new ShareLinks(paths.DATA_DIR);
   const loginDeps = {
     operator,
     throttle: new LoginThrottle(),
     logger: web,
     backendKeys,
   };
+  registerTwoFactorRoutes(router, loginDeps);
   registerLoginRoutes(router, loginDeps);
   const credentialRoots = resolveRoots(config.env);
   const credentialDir = await piAgentDir(credentialRoots, preparePiAgentDir);
@@ -328,6 +367,65 @@ export async function buildApp(options: AppOptions): Promise<App> {
     (fields) => logEvent(web, INFO, "remote_call", { fields: { ...fields } }),
   );
   durable.remoteSettings = connectedBackends;
+  let homeConnected = (): void => {};
+  const environments = await ConfiguredEnvironments.load(credentialDir, {
+    onRequest: (request, label) => environmentCall(request, label),
+    onHomeConnected: () => homeConnected(),
+    liveAgents: () =>
+      conversations.projectionReady() && conversations.scanComplete()
+        ? [
+            ...conversations
+              .allConvs({ withPending: true })
+              .map((row) => String(row.id)),
+            HOME_AGENT,
+          ]
+        : null,
+    placed: (label) =>
+      conversations
+        .allConvs({ withPending: true })
+        .filter((row) => row.machine === label)
+        .map((row) => String(row.id))
+        .sort(),
+    worktreeMembership: () => {
+      if (!conversations.projectionReady() || !conversations.scanComplete())
+        return null;
+      const rows = conversations.allConvs({ withPending: true });
+      const known = new Set(rows.map((row) => String(row.id)));
+      return [
+        ...rows.map((row) =>
+          typeof row.workdir === "string"
+            ? { id: String(row.id), workdir: row.workdir }
+            : { id: String(row.id) },
+        ),
+        ...nodes
+          .nodeCids()
+          .filter((cid) => !known.has(cid))
+          .map((id) => ({ id })),
+      ];
+    },
+  });
+  durable.environments = environments;
+  // Only the start command chooses home; Settings never changes it.
+  // RECURSE_DEFAULT_MACHINE: the name before the rename (older launchers, .env).
+  const home =
+    config.env.RECURSE_DEFAULT_ENVIRONMENT ??
+    config.env.RECURSE_DEFAULT_MACHINE;
+  if (home && home !== LOCAL_ENVIRONMENT) {
+    if (!environments.has(home))
+      throw new Error(
+        `--default-environment ${home}: no environment with that label`,
+      );
+    durable.defaultEnvironment = home;
+    environments.home = home;
+  }
+  const uploadHome = durable.home();
+  setUploadHome(
+    uploadHome ? { home: uploadHome, dataDir: config.paths.DATA_DIR } : null,
+  );
+  instance.shutdownController.signal.addEventListener("abort", () =>
+    environments.close(),
+  );
+  registerEnvironmentRoutes(router, environments);
   connectedBackends.busy = () =>
     [...durable.liveRows.keys()].some(
       (cid) =>
@@ -351,10 +449,11 @@ export async function buildApp(options: AppOptions): Promise<App> {
         const row = conversations.metadataSnapshot(cid);
         return row ? String(row.title ?? cid) : undefined;
       },
+      load: (cid) => conversations.metadataSnapshot(cid),
     },
     (fields) => logEvent(web, INFO, "agent_backend_request", { fields }),
   );
-  registerRelayRoutes(
+  const relayInbox = registerRelayRoutes(
     router,
     connectedBackends,
     {
@@ -362,10 +461,16 @@ export async function buildApp(options: AppOptions): Promise<App> {
         const row = conversations.metadataSnapshot(cid);
         return row ? String(row.title ?? cid) : undefined;
       },
+      load: (cid) => conversations.metadataSnapshot(cid),
     },
     (name, work) => {
       void instance.tasks
-        .spawn(name, work, instance.shutdownController.signal)
+        .spawn(
+          name,
+          (signal) =>
+            slowSpan("relay_poll_call", undefined, () => work(signal)),
+          instance.shutdownController.signal,
+        )
         .catch(() => {});
     },
     instance.delivery,
@@ -390,7 +495,25 @@ export async function buildApp(options: AppOptions): Promise<App> {
     displayName: config.displayName,
     release,
     readinessSnapshot: () => lifecycle.readinessSnapshot(),
+    sleepCheckUrl: options.env.RECURSE_SLEEP_CHECK_URL || undefined,
   });
+  // A revived agent on another environment runs in its folder there, not in its stored workdir.
+  const revivedWhere = async (revived: Record<string, unknown>) => {
+    const id = String(revived.id);
+    const cwd = await durable.environmentCwd(id);
+    const environment = durable.currentEnvironment(id);
+    // Named only when there is a choice: home or the agent's environment isn't local.
+    const named =
+      environment !== LOCAL_ENVIRONMENT ||
+      durable.defaultEnvironment !== LOCAL_ENVIRONMENT;
+    return {
+      ...revived,
+      ...(named && { environment }),
+      ...(cwd !== null && { workdir: cwd }),
+    };
+  };
+  const readable = (ex: Exchange) =>
+    readableBy(ex, (id) => conversations.load(id, { withPending: false }));
   registerTreeRoutes(router, {
     ...stopDeps,
     requireActionReady,
@@ -406,18 +529,23 @@ export async function buildApp(options: AppOptions): Promise<App> {
     },
     loopbackAuthenticated: loopback,
     projectionReady: () => conversations.projectionReady(),
+    scanComplete: () => conversations.scanComplete(),
     nodeCids: () => nodes.nodeCids(),
     cliIndex: async () =>
-      conversations
-        .cliIndex()
-        .map((row) => ({ ...row, shells: shellView(String(row.id)).items })),
+      cliIndex(
+        conversations.allConvs({ withPending: false }),
+        instance.liveStatus,
+      ).map((row) => ({ ...row, shells: shellView(String(row.id)).items })),
     transcript,
+    readable,
     stopDiagnostics: new StopDiagnosticBuckets(),
     revive: {
       search: (query, offset, limit) =>
         durable.archive.search(query, offset, limit),
-      revive: (target, parent) => instance.revive.revive(target, parent),
-      reviveFrom: (path, parent) => instance.revive.reviveFrom(path, parent),
+      revive: async (target, parent, cap) =>
+        revivedWhere(await instance.revive.revive(target, parent, cap)),
+      reviveFrom: async (path, parent, cap) =>
+        revivedWhere(await instance.revive.reviveFrom(path, parent, cap)),
     },
   });
   registerTreeEvents(
@@ -425,6 +553,8 @@ export async function buildApp(options: AppOptions): Promise<App> {
     instance.treeView,
     connectedBackends,
     requireActionReady,
+    web,
+    config.paths.THEMES_FILE,
   );
   const searchable = () =>
     conversations
@@ -443,19 +573,18 @@ export async function buildApp(options: AppOptions): Promise<App> {
     target: (cid) => durable.searchTarget(cid),
     archive: durable.archive,
     search: durable.messageSearch,
+    currentTurn: (cid) => durable.liveRows.get(cid)?.runFirstEntry,
+    readable,
   });
   const warnModelList = (event: string, fields: Record<string, string>) =>
     logEvent(web, WARNING, event, { fields });
   const modelUpdates = new PiModelUpdater({
     nativeRequest: (request, opts) =>
       instance.oauth.nativeRequest(request, opts),
-    config,
+    catalog: config.models,
     warn: warnModelList,
     spawn: (name, work) =>
       instance.tasks.spawn(name, work, instance.shutdownController.signal),
-    afterUpdate: async () => {
-      await config.writeAvailableModels();
-    },
   });
   const send = process.send?.bind(process);
   const recurseUpdates = new RecurseUpdates({
@@ -484,7 +613,19 @@ export async function buildApp(options: AppOptions): Promise<App> {
     piAgentDir: () => piAgentDir(credentialRoots, preparePiAgentDir),
     mutateExternalStorage: (work) => mutate(work),
   });
+  registerHooksRoutes(router, {
+    hooks: instance.durable.hooks,
+    config,
+    liveIds: () => instance.durable.deps.liveIds(),
+    readable,
+    mutate,
+  });
+  registerPermissionsRoutes(router, {
+    permissions: config.permissions,
+    mutate,
+  });
   registerNotificationRoutes(router, instance.notifications, {
+    frontend,
     workerSource: join(sourceRoot, "web", "push-worker.ts"),
     displayName: config.displayName,
     brandingFile: join(paths.CONFIG_DIR, "branding.json"),
@@ -494,6 +635,7 @@ export async function buildApp(options: AppOptions): Promise<App> {
     changeTags: (cids, change, by, now) =>
       conversations.changeTags(cids, change, by, now),
     title: (cid) => (conversations.convRowExists(cid) ? cid : undefined),
+    readable,
     now: () => Date.now() / 1000,
   });
   registerSidebarScriptRoutes(router, instance.sidebarScript);
@@ -509,7 +651,7 @@ export async function buildApp(options: AppOptions): Promise<App> {
     reap: (cid) => instance.reap.requestReap(cid),
     deliver: async (cid, content) => {
       const id = await delivery.deliver(cid, content, {
-        start: false,
+        requestLegacyRun: false,
         origin: "operator",
       });
       delivery.requestRun(cid);
@@ -518,14 +660,38 @@ export async function buildApp(options: AppOptions): Promise<App> {
     promote: (cid) => instance.durable.promotions.request(cid),
     log: (event, fields) => logEvent(web, INFO, event, { fields }),
   });
-  const sendMessage = registerConversationRoutes(router, {
-    requireActionReady,
+  const conversationNodes = {
+    existing: (cid: string) => nodes.existing(cid),
+    node: (cid: string) => {
+      const node = nodes.node(cid);
+      return {
+        setSafety: (off: boolean, onNoticed: () => void) =>
+          node.setSafety(off, onNoticed),
+        safetyState: () => node.safetyState(),
+        renameTitle: (title: string, order: string) =>
+          node.renameTitle(title, order),
+        piStatus: () => durable.liveStatus(cid)[0],
+      };
+    },
+  };
+  const liveRunId = (cid: string) => durable.liveStatus(cid)[1];
+  registerServiceConversationRoutes(router, {
     serviceCreateSlots: new CreateSlots(),
+    store: conversations,
+    delivery,
+    reads,
+    create: instance.create,
+    nodes: conversationNodes,
+    liveRunId,
+  });
+  const { sendMessage, admitSpawn } = registerConversationRoutes(router, {
+    requireActionReady,
     notifications: instance.notifications,
     log: web,
     monotonicMs: () => performance.now(),
+    environmentExists: (label) => environments.has(label),
+    defaultEnvironment: () => durable.defaultEnvironment,
     store: conversations,
-    mutateExternalStorage: mutate,
     delivery,
     reads,
     describeUpload: (collection, owner, aid) =>
@@ -538,8 +704,6 @@ export async function buildApp(options: AppOptions): Promise<App> {
         requireActionReady();
         return instance.create.create(o);
       },
-      createOrRejoinServiceConversation: (o) =>
-        instance.create.createOrRejoinServiceConversation(o),
       setTakenOver: (cid, takenOver) =>
         instance.create.setTakenOver(cid, takenOver),
     },
@@ -549,24 +713,15 @@ export async function buildApp(options: AppOptions): Promise<App> {
     deliverStop: (cid, body) => deliverStop(stopDeps, cid, body),
     configActions: instance.configActions,
     compaction: instance.parked,
-    nodes: {
-      existing: (cid) => nodes.existing(cid),
-      node: (cid) => {
-        const node = nodes.node(cid);
-        return {
-          setSafety: (off) => node.setSafety(off),
-          renameTitle: (title, order) => node.renameTitle(title, order),
-
-          piStatus: () => durable.liveStatus(cid)[0],
-        };
-      },
-    },
-    liveRunId: (cid) => durable.liveStatus(cid)[1],
+    nodes: conversationNodes,
+    liveRunId,
     durable: instance.durable,
     drafts: instance.drafts,
     config: {
-      resolveEffortLevel: (level) => config.resolveEffortLevel(level),
+      resolveEffortLevel: (level) => config.levels.resolveEffortLevel(level),
+      isFileProviderModel: (model) => config.models.isFileProviderModel(model),
       piBgShellEnabled: paths.PI_BG_SHELL_ENABLED,
+      permissions: config.permissions,
     },
     agentTools: instance.agentTools,
     shellView: async (cid) => shellView(cid),
@@ -574,32 +729,54 @@ export async function buildApp(options: AppOptions): Promise<App> {
       read: (cid) => instance.reconciler.readSpawnOutcome(cid),
       observe: (cid) => instance.reconciler.observeSpawnOutcome(cid),
     },
+    githubRepoUrl: (stored) => instance.pullRequests.githubRepoUrl(stored),
+  });
+  registerConversationChangesRoutes(router, {
+    store: conversations,
+    durable,
     prs: instance.conversationPrs,
     git: {
-      workdirFile: (key) => instance.agentTemp.workdirFile(key),
       resolveDiffCwd: (stored, persisted, signal) =>
         instance.workdirGit.resolveDiffCwd(stored, persisted, signal),
-      worktreeDiff: (cwd, base, source, signal) =>
-        instance.workdirGit.worktreeDiff(cwd, base, source, signal),
-      diffFile: (cwd, path, base, contents) =>
-        instance.workdirGit.diffFile(cwd, path, base, contents),
+      worktreeDiff: (cwd, base, source, signal, untracked) =>
+        instance.workdirGit.worktreeDiff(cwd, base, source, signal, untracked),
+      diffFile: (cwd, path, base, contents, snapshot) =>
+        instance.workdirGit.diffFile(cwd, path, base, contents, snapshot),
       pullRequestDiff: (url, path, queue) =>
-        instance.workdirGit.pullRequestDiff(url, path, queue),
-      diffCandidates: (cwd) => instance.workdirGit.diffCandidates(cwd),
-      githubRepoUrl: (stored, file) =>
-        instance.workdirGit.githubRepoUrl(stored, file),
+        instance.pullRequests.pullRequestDiff(url, path, queue),
+      diffCandidates: (cwd, signal) =>
+        instance.workdirGit.diffCandidates(cwd, signal),
+    },
+    remote: (cid, signal) => {
+      const label = durable.currentEnvironment(cid);
+      if (label === LOCAL_ENVIRONMENT) return null;
+      const client = environments.has(label)
+        ? environments.client(label)
+        : null;
+      if (client?.state.state !== "connected")
+        throw new HttpError(503, `environment ${label} is not connected`);
+      const place = new RemoteGitPlace(client, label, HOME_AGENT, signal);
+      return {
+        git: instance.workdirGit.at(place),
+        cwd: () => durable.environmentCwd(cid),
+        unavailable: () => place.unavailable,
+      };
     },
   });
   registerApiV1(router, {
-    compact: (cid) =>
-      compactConversation(
+    compact: (cid, ex) => {
+      requireActReach(ex, cid, (id) => conversations.load(id));
+      return compactConversation(
         { store: conversations, durable, compaction: instance.parked },
         cid,
-      ),
+      );
+    },
     changeSidebarTags,
+    load: (id) => conversations.load(id, { withPending: false }),
     tree: () => instance.treeView.serveBase(),
     shells: shellView,
     queued: (cid) => durable.metadata(cid).pending.length,
+    runningHooks: (cid) => durable.hooks.running(cid),
     context: (row) =>
       agentContext(row, durable.cachedContextUsage(String(row.id)), config),
     requireReady: requireActionReady,
@@ -609,8 +786,90 @@ export async function buildApp(options: AppOptions): Promise<App> {
     release,
     sendMessage,
     transcript,
+    admitSpawn,
+    queuedSpawns: () => instance.tree.queuedSpawns(),
+    spawnOutcome: (cid) => instance.reconciler.readSpawnOutcome(cid),
+    keyLive: async (ex) =>
+      (await apiKeys.verify(
+        ex.request.headers.get("authorization") ?? "",
+        "",
+      )) !== null,
+    createRetryAfter: (id) => apiKeys.retryAfter(id, "create"),
+    readable,
+  });
+  registerApiKeyRoutes(router, {
+    apiKeys,
+    load: (id) => conversations.load(id, { withPending: false }),
+    all: () => conversations.allConvs({ withPending: false }),
+  });
+  const loadSaved = (id: string) =>
+    conversations.load(id, { withPending: false });
+  registerShareLinkRoutes(router, {
+    links: shareLinks,
+    load: loadSaved,
+    safetyOff: (id) => {
+      const safety = conversationNodes.node(id).safetyState();
+      return !!safety && !!(safety.safety_off || safety.safety_off_active);
+    },
+    throttle: new LoginThrottle(),
   });
   registerFileRoutes(router, filesDeps);
+  const remoteExplorers = new Map<string, RemoteExplorer>();
+  /** A named environment other than the agent's; never this server's disk. */
+  const explorerEnvironment = (cid: string, environment?: string) => {
+    if (
+      environment === undefined ||
+      environment === durable.currentEnvironment(cid)
+    )
+      return undefined;
+    if (environment === LOCAL_ENVIRONMENT)
+      throw new HttpError(422, "publications here carry no environment");
+    return environment;
+  };
+  environments.onChange(() => {
+    for (const [label, remote] of remoteExplorers)
+      if (
+        !environments.has(label) ||
+        remote.client !== environments.client(label)
+      ) {
+        remote.close();
+        remoteExplorers.delete(label);
+      }
+  });
+  const explorer = registerExplorerRoutes(router, {
+    // Another named environment is browsed from `/` (these routes are operator-only).
+    cwd: async (cid, environment) =>
+      explorerEnvironment(cid, environment) !== undefined
+        ? "/"
+        : durable.currentEnvironment(cid) === LOCAL_ENVIRONMENT
+          ? filesDeps.imageCwd(cid)
+          : ((await durable.environmentCwd(cid)) ??
+            Promise.reject(
+              new HttpError(503, "the agent's environment is not connected"),
+            )),
+    remote: (cid, environment) => {
+      const label =
+        explorerEnvironment(cid, environment) ??
+        durable.currentEnvironment(cid);
+      if (label === LOCAL_ENVIRONMENT) return null;
+      if (!environments.has(label))
+        throw new HttpError(503, `environment ${label} was removed`);
+      let remote = remoteExplorers.get(label);
+      if (!remote) {
+        remote = new RemoteExplorer(label, environments.client(label));
+        remoteExplorers.set(label, remote);
+      }
+      return remote;
+    },
+    signal: instance.shutdownController.signal,
+    guestWriteRefusal: (cid) =>
+      scopedRefusal(
+        conversationNodes.node(cid).safetyState(),
+        conversations.load(cid)?.permissions ?? {},
+      ),
+    search: (cid, cwd, query, signal) =>
+      durable.searchService(FffWorker).fileNames(cid, cwd, query, signal),
+  });
 
   const loopLag = new LoopLag({
     logger: logger("loop_lag", sink),
@@ -619,6 +878,19 @@ export async function buildApp(options: AppOptions): Promise<App> {
 
     jobs: () => instance.tasks.names().filter((name) => name !== "watcher"),
   });
+  const secretFile = paths.RECURSE_PROXY_SIGN_IN?.secretFile;
+  const proxySecret = secretFile
+    ? (
+        await readFile(secretFile, "utf8").catch((error: Error) => {
+          throw new Error(`RECURSE_PROXY_SECRET_FILE: ${error.message}`);
+        })
+      ).trim()
+    : null;
+  const jwtSettings = paths.RECURSE_PROXY_SIGN_IN?.jwt;
+  const proxyJwt = jwtSettings
+    ? new ProxyJwtVerifier(jwtSettings, web, options.operatorNow)
+    : null;
+  proxyJwt?.start();
   const composed = composeApp({
     router,
     loopLag,
@@ -628,19 +900,28 @@ export async function buildApp(options: AppOptions): Promise<App> {
     auth: requestAuth({
       operator,
       backendKeys,
+      apiKeys,
       service: new ServiceAuth({
         principalsFile: paths.RECURSE_SERVICE_PRINCIPALS_FILE,
         tokenFile: paths.RECURSE_SERVICE_TOKEN_FILE,
       }),
       loopbackToken,
-      tailscaleLogin: paths.RECURSE_TAILSCALE_LOGIN,
+      agentToken: (token) =>
+        verifyAgentToken(paths.DATA_DIR, token, (cid) =>
+          conversations.convRowExists(cid),
+        ),
+      trustedProxies: paths.RECURSE_TRUSTED_PROXIES,
+      proxySignIn: paths.RECURSE_PROXY_SIGN_IN,
+      proxySecret,
+      proxyJwt,
       serviceOwns: async (principal, cid) =>
-        conversations.serviceOwnsConversation(principal, cid),
+        serviceBindings.serviceOwnsConversation(principal, cid),
       logger: web,
       remoteEventLabel: (authorization) =>
         connectedBackends.callbackLabel(authorization),
       operatorSeen: (origin) => connectedBackends.noteOperator(origin),
       homeSeen: () => connectedBackends.noteHome(),
+      guests: { links: shareLinks, load: loadSaved },
     }),
   });
 
@@ -655,11 +936,38 @@ export async function buildApp(options: AppOptions): Promise<App> {
     return response;
   };
 
+  // Invariant: An agent's call forwarded by an environment is authenticated only by
+  // its per-agent token, as a loopback call; the operator's token is refused.
+  // Its environment is the tunnel that carried it, never anything it sent.
+  const environmentCall = async (
+    request: Request,
+    label: string,
+  ): Promise<Response> => {
+    const token = request.headers.get("x-loopback-token") ?? "";
+    if (!token.startsWith(AGENT_TOKEN_PREFIX))
+      return jsonResponse({ detail: "invalid or revoked agent token" }, 401);
+    const url = new URL(request.url);
+    return await handler({
+      request,
+      url,
+      path: unquote(url.pathname),
+      peer: { host: "127.0.0.1", port: 0 },
+      client: { host: "127.0.0.1", port: 0 },
+      scheme: "http",
+      route: null,
+      params: {},
+      query: {},
+      bodyLimit: MAX_HTTP_BODY,
+      state: { from_environment: label },
+      disableTimeout: () => {},
+    });
+  };
+
   const step = async (event: string, work: () => Promise<unknown>) => {
     try {
       await startupMetrics.measure(event, async (m) => {
         m.count("calls");
-        await work();
+        await slowSpan(`${event}_call`, undefined, work);
       });
     } catch (error) {
       logException(web, `${event}_failed`, error, { fields: { step: event } });
@@ -667,11 +975,17 @@ export async function buildApp(options: AppOptions): Promise<App> {
   };
 
   const requireWorkingArea = async (): Promise<void> => {
-    if (!(await fenced(() => instance.workdirGit.ready())))
+    if (!(await fenced(() => instance.workdirGit.ready()))) {
+      if (
+        (await instance.workdirGit.targetIsGitRepo()) &&
+        (await findGit(options.env)) === null
+      )
+        throw new GitMissing(GIT_TARGET);
       throw new Error(
         "working area not ready: run setup (`./recurse <target>`) " +
           "or redeploy the instance",
       );
+    }
     if (await fenced(() => instance.workdirGit.cloneTargetMismatch()))
       throw new Error(
         "working area belongs to a different target: run setup fresh " +
@@ -687,15 +1001,7 @@ export async function buildApp(options: AppOptions): Promise<App> {
       const owner = String(receipt.owner_agent_id);
       const id = String(receipt.id);
       try {
-        const result = await mutate(() =>
-          artifacts.deleteArtifact(
-            artifactCtx,
-            owner,
-            id,
-            String(receipt.version),
-          ),
-        );
-        await finishArtifactDeletion(filesDeps, result);
+        await removeArtifact(owner, id, String(receipt.version));
       } catch (error) {
         if (error instanceof artifacts.ArtifactConflict) {
           try {
@@ -725,15 +1031,17 @@ export async function buildApp(options: AppOptions): Promise<App> {
         afterStorage: async () => {
           await sink.persist(paths.DATA_DIR);
           logEvent(web, INFO, "application_started");
-          await step("recover_artifact_directories", () =>
-            artifacts.recoverArtifactDirectories(artifactCtx),
-          );
-          await step("migrate_artifact_directories", () =>
-            artifacts.migrateArtifactDirectories(artifactCtx),
-          );
-          await step("migrate_artifact_commit_hooks", () =>
-            artifacts.migrateCommitHooks(artifactCtx),
-          );
+          if (instance.durable.home() === null) {
+            await step("recover_artifact_directories", () =>
+              artifacts.recoverArtifactDirectories(artifactCtx),
+            );
+            await step("migrate_artifact_directories", () =>
+              artifacts.migrateArtifactDirectories(artifactCtx),
+            );
+            await step("migrate_artifact_commit_hooks", () =>
+              artifacts.migrateCommitHooks(artifactCtx),
+            );
+          }
         },
         beforeWatcher: async () =>
           startupMetrics.measure("require_working_area", requireWorkingArea),
@@ -749,11 +1057,8 @@ export async function buildApp(options: AppOptions): Promise<App> {
     instance.durable.warmSearch();
     let running: RunningServer;
     try {
-      const socket = paths.RECURSE_TAILSCALE_LOGIN
-        ? await tailscaleSocket(paths.DATA_DIR)
-        : undefined;
       running = startServer({
-        tailscaleSocket: socket,
+        trustedProxies: paths.RECURSE_TRUSTED_PROXIES,
         handler,
         logger: web,
         host: o.host,
@@ -765,14 +1070,20 @@ export async function buildApp(options: AppOptions): Promise<App> {
           // Invariant: Requests served during the drain may queue agent-store
           // writes: the store is disposed only once the drain ends or hits its
           // bound.
-          await instance.shutdown(drained).finally(() => config.close());
+          await explorer
+            .close()
+            .finally(() =>
+              instance.shutdown(drained).finally(() => config.close()),
+            );
           await sink.file?.close().catch(() => undefined);
         },
       });
     } catch (error) {
       // Invariant: The watcher is already running: stop it before failing (port
       // in use).
-      await instance.shutdown().finally(() => config.close());
+      await explorer
+        .close()
+        .finally(() => instance.shutdown().finally(() => config.close()));
       throw error;
     }
     loopLag.start();
@@ -783,13 +1094,20 @@ export async function buildApp(options: AppOptions): Promise<App> {
       work: (signal: AbortSignal) => Promise<void>,
     ) =>
       detached.push(
-        instance.tasks.spawn(name, work, signal).catch((error) => {
-          if (!signal.aborted)
-            logException(web, `${name}_failed`, error, { level: ERROR });
-        }),
+        instance.tasks
+          .spawn(
+            name,
+            (signal) => slowSpan(`${name}_call`, undefined, () => work(signal)),
+            signal,
+          )
+          .catch((error) => {
+            if (!signal.aborted)
+              logException(web, `${name}_failed`, error, { level: ERROR });
+          }),
       );
     track("git-identity", async () => {
       if (
+        (await findGit(options.env)) !== null &&
         (await instance.workdirGit.targetIsGitRepo()) &&
         !(await prepareGitIdentity(paths.REPO_DIR, options.env))
       )
@@ -798,9 +1116,6 @@ export async function buildApp(options: AppOptions): Promise<App> {
           "event=git_identity_missing Set user.name and user.email, or configure a GitHub token.",
         );
     });
-    track("serve-ready-chain", () =>
-      step("write_available_models", async () => config.writeAvailableModels()),
-    );
     // Invariant: Local read of Pi's model list; never delays serving or a turn,
     // and a failure keeps the previous list (step logs its duration and
     // failure).
@@ -809,12 +1124,9 @@ export async function buildApp(options: AppOptions): Promise<App> {
         listPiModels({
           nativeRequest: (request, opts) =>
             instance.oauth.nativeRequest(request, opts),
-          config,
+          catalog: config.models,
           warn: warnModelList,
         }),
-      );
-      await step("write_available_models", async () =>
-        config.writeAvailableModels(),
       );
     });
     track("message-search-backfill", (signal) =>
@@ -841,6 +1153,19 @@ export async function buildApp(options: AppOptions): Promise<App> {
       );
       if (signal.aborted) return;
       await step("recover_artifact_deletions", recoverArtifactDeletions);
+      // Receipts home held while unreachable finish when it reconnects.
+      let recovering: Promise<void> | null = null;
+      homeConnected = () => {
+        recovering ??= recoverArtifactDeletions()
+          .catch((error) =>
+            logEvent(web, WARNING, "artifact_deletion_recovery_failed", {
+              fields: { error: String(error) },
+            }),
+          )
+          .finally(() => {
+            recovering = null;
+          });
+      };
     });
     return running;
   };
@@ -853,5 +1178,6 @@ export async function buildApp(options: AppOptions): Promise<App> {
     serve,
     detached,
     connectedBackends,
+    relayInbox,
   };
 }

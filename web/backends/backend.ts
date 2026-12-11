@@ -5,26 +5,11 @@
 import { connectionHealth, createApiClient } from "../api.js";
 import { ConnectionHealth } from "../connection/health.js";
 
-import { validBackendLabel } from "../../src/backends/label.js";
-
-export function parseConversationId(id: string): {
-  label: string;
-  cid: string;
-} {
-  const slash = id.indexOf("/");
-  if (slash === -1) return { label: "", cid: id };
-  const label = id.slice(0, slash);
-  const cid = id.slice(slash + 1);
-  if (!validBackendLabel(label) || !cid || cid.includes("/"))
-    throw new Error("Invalid backend conversation id");
-  return { label, cid };
-}
-
-export function conversationId(label: string, cid: string): string {
-  if (cid.includes("/") || (label && !validBackendLabel(label)))
-    throw new Error("Invalid backend conversation id");
-  return label ? `${label}/${cid}` : cid;
-}
+import { validBackendLabel } from "../../src/shared/backend_label/index.js";
+import {
+  conversationId,
+  parseConversationId,
+} from "./conversation-id/index.js";
 
 export class Backend {
   readonly base: string;
@@ -35,6 +20,7 @@ export class Backend {
   readonly api: ReturnType<typeof createApiClient>["api"];
   readonly apiJson: ReturnType<typeof createApiClient>["apiJson"];
   readonly jpost: ReturnType<typeof createApiClient>["jpost"];
+  readonly call: ReturnType<typeof createApiClient>["call"];
 
   constructor(readonly label: string) {
     // Invariant: Dot-only labels normalize out of the proxy path in browsers.
@@ -47,12 +33,15 @@ export class Backend {
           typeof navigator === "undefined" || navigator.onLine !== false,
         )
       : connectionHealth;
-    const client = createApiClient(this.connectionHealth, !label);
+    const client = createApiClient(this.connectionHealth, !label, (path) =>
+      this.url(path),
+    );
     this.api = (path, opts, health) => client.api(this.url(path), opts, health);
     this.apiJson = (path, opts, health) =>
       client.apiJson(this.url(path), opts, health);
     this.jpost = (path, body, health) =>
       client.jpost(this.url(path), body, health);
+    this.call = client.call;
   }
 
   url(path: string): string {

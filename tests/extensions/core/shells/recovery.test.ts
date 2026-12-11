@@ -11,18 +11,16 @@ import {
   type Notifier,
   ShellRegistry,
   type ShellConfig,
-  verifySignalIdentity,
 } from "../../../../src/extensions/core/shells/registry.ts";
 
 interface Captured {
   text: string;
-  triggerTurn: boolean;
 }
 class FakeNotifier implements Notifier {
   messages: Captured[] = [];
   errors: string[] = [];
-  send(text: string, opts: { triggerTurn: boolean }) {
-    this.messages.push({ text, triggerTurn: opts.triggerTurn });
+  send(text: string) {
+    this.messages.push({ text });
   }
   error(message: string) {
     this.errors.push(message);
@@ -98,7 +96,6 @@ test("a transient initial ownership-write failure retries from a monitor tick", 
     async () => (await store.readRecord(shell.id))?.status === "running",
   );
   const record = (await store.readRecord(shell.id))!;
-  assert.ok(record.identity, "retried ownership record is identity verified");
   assert.equal(record.pid, shell.pid);
   assert.equal(record.pgid, shell.pgid);
   await store.remove(shell.id);
@@ -106,7 +103,6 @@ test("a transient initial ownership-write failure retries from a monitor tick", 
   await waitFor(
     async () => (await store.readRecord(shell.id))?.status === "running",
   );
-  assert.equal((await store.readRecord(shell.id))?.identity, record.identity);
   await reg.shutdown();
 });
 
@@ -197,7 +193,7 @@ test("eviction removes old terminated records and their files", async () => {
     const heldA = reg.retainOutput(a);
     const nestedA = reg.retainOutput(a);
     const heldB = reg.retainOutput(b);
-    assert.ok(await reg.completionPersistence()!.acknowledge([a.id, b.id]));
+    assert.ok(await reg.acknowledgeCompletions([a.id, b.id]));
     assert.ok(existsSync(a.logPath));
     assert.ok(existsSync(b.logPath));
     heldA[Symbol.dispose]();
@@ -221,12 +217,8 @@ test("eviction removes old terminated records and their files", async () => {
 test("a failed background spawn is durably queued for delivery", async () => {
   const { logDir, stateBase } = testDirs();
   const store = new RegistryStore(stateBase, "sess");
-  const reg = new ShellRegistry(
-    new FakeNotifier(),
-    cfg(logDir, { shell: "/definitely/missing/bash" }),
-    store,
-  );
-  const shell = reg.run("echo never", "background", process.cwd());
+  const reg = new ShellRegistry(new FakeNotifier(), cfg(logDir), store);
+  const shell = reg.run("echo never", "background", join(logDir, "missing"));
   await reg.waitForLaunch(shell);
   await waitFor(async () => shell.completed);
   await store.flush(shell.id);
@@ -246,35 +238,6 @@ test("teardown freezes records as running so a resume can recover them", async (
     async () => (await store.readRecord(shell.id))?.status === "running",
   );
   await reg.shutdown();
-  await waitFor(
-    async () =>
-      !!shell.child &&
-      (shell.child.exitCode !== null || shell.child.signalCode !== null),
-  );
+  assert.equal(shell.completed, true);
   assert.equal((await store.readRecord(shell.id))?.status, "running");
-});
-
-test("verifySignalIdentity passes the owner, refuses strangers", async () => {
-  const { logDir, stateBase } = testDirs();
-  const reg = new ShellRegistry(
-    new FakeNotifier(),
-    cfg(logDir),
-    new RegistryStore(stateBase, "s"),
-  );
-  const shell = reg.run("sleep 30", "background", process.cwd());
-  await reg.waitForLaunch(shell);
-  try {
-    await waitFor(async () => shell.pid !== undefined);
-    assert.equal(verifySignalIdentity(shell), true);
-    assert.equal(verifySignalIdentity({ ...shell, identity: "0" }), false);
-    assert.equal(
-      verifySignalIdentity({
-        ...shell,
-        bootId: "00000000-0000-0000-0000-000000000000",
-      }),
-      false,
-    );
-  } finally {
-    await reg.shutdown();
-  }
 });

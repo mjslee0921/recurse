@@ -2,8 +2,9 @@
 import { html, type TemplateResult } from "lit";
 import { until } from "lit/directives/until.js";
 import { unsafeHTML } from "lit/directives/unsafe-html.js";
-import type { FilePreviewState, SessionFile } from "./model.js";
-import { MAX_RENDER_ROWS, renderPatch, type ViewLine } from "../diff/render.js";
+import type { FilePreviewState } from "./collection.js";
+import type { SessionFile } from "./model.js";
+import { MAX_RENDER_ROWS, renderPatch, type ViewLine } from "../diff/index.js";
 
 const previews = new WeakMap<FilePreviewState, Promise<TemplateResult>>();
 const settled = new WeakSet<FilePreviewState>();
@@ -18,10 +19,11 @@ export function diffPending(
 }
 
 export function isDiff(file: SessionFile, text: string): boolean {
+  const mediaType = file.media_type ?? "";
   return (
     /\.(diff|patch)$/i.test(file.name) ||
-    /^(text\/x-diff|text\/x-patch)$/.test(file.media_type) ||
-    (/^(application\/octet-stream|text\/plain)(;|$)/.test(file.media_type) &&
+    /^(text\/x-diff|text\/x-patch)$/.test(mediaType) ||
+    (/^(application\/octet-stream|text\/plain)(;|$)/.test(mediaType) &&
       /^(diff --git |--- [^\n]+\n\+\+\+ |@@ )/.test(text))
   );
 }

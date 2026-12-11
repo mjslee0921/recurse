@@ -3,6 +3,7 @@
 // /view tails are unsubscribed fallback, failed-stream catch-up, or settled-run
 // readback before painting idle.
 import { backendFor } from "./backends/backend.js";
+import { apiPath } from "../src/shared/api/index.js";
 import {
   openSseConnection,
   type SseConnection,
@@ -10,16 +11,20 @@ import {
   type SseConnectionOptions,
 } from "./connection/sse-transport.js";
 import type { ViewPage } from "./row-thread-state/view-blocks.js";
+import { modelStep } from "./model-step/index.js";
 
 export function focusedEventsUrl(cid: string, viewing = false): string {
   return backendFor(cid).url(
-    `/api/conversations/${encodeURIComponent(cid)}/events?text_deltas=true${viewing ? "&viewing=true" : ""}`,
+    apiPath("GET /api/conversations/{cid}/events", {
+      params: { cid },
+      query: { text_deltas: "true", ...(viewing ? { viewing: "true" } : {}) },
+    }),
   );
 }
 
 // A served page is one JSON object shaped like a /view window. Malformed
 // payloads keep the held rows and never blank the thread.
-export function parseFocusedEventPage(raw: unknown): ViewPage | null {
+function parseFocusedEventPage(raw: unknown): ViewPage | null {
   if (typeof raw !== "string" || !raw) return null;
   let parsed: unknown;
   try {
@@ -38,7 +43,7 @@ export function parseFocusedEventPage(raw: unknown): ViewPage | null {
   return parsed as ViewPage;
 }
 
-export function parseTerminalStatus(raw: unknown): string | null {
+function parseTerminalStatus(raw: unknown): string | null {
   if (typeof raw !== "string" || !raw) return null;
   try {
     const status = (JSON.parse(raw) as { status?: unknown }).status;
@@ -48,21 +53,21 @@ export function parseTerminalStatus(raw: unknown): string | null {
   }
 }
 
-export interface FocusedEventHandlers {
+interface FocusedEventHandlers {
   onPage: (kind: "snapshot" | "rows", page: ViewPage, at: number) => void;
   onTerminal: (status: string) => void;
   onActivity?: () => void;
   onTransportError: () => void;
 }
 
-export interface FocusedEventOptions {
+interface FocusedEventOptions {
   /** Visible main conversation, not an embedded side conversation. */
   viewing?: boolean;
   /** Held tail cursor ({instance}:{revision}) to resync from on connect. */
   lastEventId?: string | null;
 }
 
-export type FocusedTransportFactory = (
+type FocusedTransportFactory = (
   url: string,
   options: SseConnectionOptions,
   handlers: SseConnectionHandlers,
@@ -112,6 +117,7 @@ export function subscribeFocusedEvents(
     },
   );
   if (!conn) return null;
+  if (options.viewing) modelStep("ConversationRun", "Open", cid);
   let closed = false;
   return {
     cid,
@@ -119,6 +125,7 @@ export function subscribeFocusedEvents(
       if (closed) return;
       closed = true;
       conn.close();
+      if (options.viewing) modelStep("ConversationRun", "Leave", cid);
     },
   };
 }

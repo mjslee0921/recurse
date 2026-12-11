@@ -12,6 +12,7 @@ import {
   type EntryId,
   type Harness,
   type SubmissionRecord,
+  type TaskId,
 } from "@earendil-works/pi-durable";
 import type { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import type { ReportHolds } from "./report_holds.ts";
@@ -54,13 +55,15 @@ export interface DurableReport {
   /** An input after these runs is still unsettled (it will start a run). */
   queued: boolean;
   finalText: string | null;
+  /** Pi's wall-clock ms when this run's reply with text ended. */
+  replyAt?: number;
   aborted: boolean;
   error: string | null;
 }
 
 export type ReportOutcome = "done" | "retry" | "hold";
 
-export interface ReporterDeps {
+interface ReporterDeps {
   child: string;
   harness: Harness;
   conversation: Conversation;
@@ -193,7 +196,7 @@ export class Reporter {
 
   private async entry(
     id: number,
-  ): Promise<{ byTask: boolean; text: string | null }> {
+  ): Promise<{ taskId: TaskId | undefined; text: string | null }> {
     const at = id as EntryId;
     const page = await this.deps.conversation.entries(
       { minEntryId: at, maxEntryId: at },
@@ -203,7 +206,7 @@ export class Reporter {
     );
     const entry = page.items[0];
     return {
-      byTask: entry?.byTaskId !== undefined,
+      taskId: entry?.byTaskId,
       text: assistantText(entry?.model?.[0]),
     };
   }
@@ -225,6 +228,14 @@ export class Reporter {
     const key = `r-${this.deps.child}-${generation}-${Number(first.id)}`;
     let outcome: ReportOutcome;
     try {
+      const reply =
+        last.status === "done"
+          ? await this.entry(Number(last.answer))
+          : undefined;
+      const replyAt =
+        reply?.text != null && reply.taskId !== undefined
+          ? (await this.deps.storage.task(reply.taskId, context))?.endedAt
+          : undefined;
       outcome = await this.deps.deliver({
         key,
         requestId: first.requestId,
@@ -235,13 +246,8 @@ export class Reporter {
         earlier: 0,
         more,
         queued,
-        finalText:
-          last.status === "done"
-            ? this.reportText(
-                (await this.entry(Number(last.answer))).text,
-                last.answer,
-              )
-            : null,
+        finalText: this.reportText(reply?.text ?? null, last.answer),
+        replyAt,
         aborted: last.status === "unanswered" && last.reason === "aborted",
         error: this.reportText(runError(last), last.entry),
       });
@@ -320,7 +326,7 @@ export class Reporter {
         if (!settled(record)) queued = true;
         const continuation =
           record.entry !== undefined &&
-          (await this.entry(Number(record.entry))).byTask;
+          (await this.entry(Number(record.entry))).taskId !== undefined;
         if (run.length && !continuation) {
           if (!(await this.deliverRun(run, generation, queued, true))) return;
           if (this.closed) return;

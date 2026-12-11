@@ -1,11 +1,12 @@
 // Reads of an open conversation for the inspector and turn views: the latest
 // captured request, tool payloads, context usage, and stored entries by id.
+import type { ThinkingText, TurnPrompt } from "../../../shared/inspector_types";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import type { EntryId } from "@earendil-works/pi-durable";
-import type { DurableHost } from "../host.ts";
+import type { DurableHost } from "./host.ts";
 import { modelResponse } from "../../view/model_response";
 import { runtime } from "./load.ts";
-import { slowSpan } from "../../../observability/slow_span";
+import { slowSpan } from "../../../observability/slow-span";
 
 type Rec = Record<string, unknown>;
 
@@ -13,7 +14,11 @@ type Rec = Record<string, unknown>;
  * The inspector's view of a Durable conversation: the system messages and
  * the whole request of its latest model call, exactly as captured.
  */
-export async function prompt(host: DurableHost, cid: string): Promise<Rec> {
+export async function prompt(
+  host: DurableHost,
+  cid: string,
+  includeSafetyReview: boolean,
+): Promise<Rec> {
   const conv = host.deps.load(cid);
   const view = {
     system: "",
@@ -26,11 +31,16 @@ export async function prompt(host: DurableHost, cid: string): Promise<Rec> {
     opened.harness,
     opened.conversation,
   );
+  const review = includeSafetyReview
+    ? await opened.reviewCaptures.latest(cid)
+    : undefined;
+  const safety_review = review ? JSON.parse(review.json) : undefined;
   const capture = await opened.captures.latest(cid);
   if (capture === undefined)
     return {
       ...view,
       naming,
+      safety_review,
       capture_status: host.isRunning(cid) ? "pending" : "unavailable",
     };
   const request = slowSpan("request_capture_decode", cid, () =>
@@ -41,6 +51,7 @@ export async function prompt(host: DurableHost, cid: string): Promise<Rec> {
   return {
     ...view,
     naming,
+    safety_review,
     system: request.context.systemPrompt ?? "",
     system_messages: request.context.messages.filter(
       (message) => message.role === "system",
@@ -55,6 +66,7 @@ export async function toolDetails(
   host: DurableHost,
   cid: string,
   artifactId: string,
+  includeOperatorFailure = false,
 ): Promise<Rec | null> {
   const { harness, conversation } = await host.open(cid);
   const { toolDetails } = await import("../tool_details.ts");
@@ -64,6 +76,7 @@ export async function toolDetails(
     await host.live(cid),
     artifactId,
     context,
+    includeOperatorFailure,
   );
   return artifact === null
     ? null
@@ -119,17 +132,26 @@ export async function thinking(
   host: DurableHost,
   cid: string,
   offset: number,
-): Promise<Rec | null> {
-  const { thinkingText } = await runtime();
+  liveRow?: string,
+): Promise<ThinkingText | null> {
+  const { thinkingText, thinkingKey } = await runtime();
+  const live = offset === -1 ? await host.live(cid) : undefined;
   const message =
     offset === -1
-      ? (await host.live(cid))?.generation?.message
+      ? live?.generation?.message
       : (await entry(host, cid, offset))?.model?.[0];
+  if (
+    liveRow !== undefined &&
+    (!message || liveRow !== thinkingKey(live?.run?.taskId, message as Rec))
+  )
+    return null;
   const text =
     (message as Rec | undefined)?.role === "assistant"
       ? thinkingText(message)
       : null;
-  return text === null ? null : { text, live: offset === -1 };
+  return text === null && liveRow === undefined
+    ? null
+    : { text, live: offset === -1 };
 }
 
 /** The stored model input or reply, addressed by Durable entry id. */
@@ -137,7 +159,7 @@ export async function turnPrompt(
   host: DurableHost,
   cid: string,
   offset: number,
-): Promise<Rec | null> {
+): Promise<TurnPrompt | null> {
   const message = (await entry(host, cid, offset))?.model?.[0] as
     | Rec
     | undefined;

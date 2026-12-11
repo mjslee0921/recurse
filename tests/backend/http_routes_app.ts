@@ -5,21 +5,26 @@ import * as artifacts from "../../src/artifacts";
 import { KeyError } from "../../src/agents/runtime/agent_node";
 import { removeFile } from "../../src/agents/runtime/attachments/publish";
 import { collectionSnapshot } from "../../src/agents/runtime/node_files";
-import { fenced } from "../../src/agents/mutation_guard";
+import { fenced } from "../../src/agents/lifecycle/mutation_guard";
 import {
   SupervisorReads,
   type ReadsDeps,
 } from "../../src/agents/supervisor/reads";
+import { BackendKeys } from "../../src/auth/backend_keys";
 import { ServiceAuth } from "../../src/auth/service";
 import { OperatorAuth } from "../../src/auth/session";
 import { logger } from "../../src/observability/runtime_logging";
 import { composeApp, startServer, type RunningServer } from "../../src/server";
+import {
+  diskSpace,
+  type DiskSpace,
+} from "../../src/agents/runtime/attachments/upload_admission";
 import { registerFileRoutes, type FilesRoutesDeps } from "../../src/web/files";
 import { publishLoopbackToken, requestAuth } from "../../src/web/request_auth";
 import { HttpError, Router } from "../../src/web/router";
 import { build, layout } from "./fixtures/agent_temp/replay";
 
-export interface HarnessNode {
+interface HarnessNode {
   reaping: boolean;
   fileOps: number;
   tryAdmitFileOp(): boolean;
@@ -32,15 +37,18 @@ export interface RoutesApp {
   readonly router: Router;
   readonly root: string;
   readonly state: { ready: boolean };
+  readonly space: { reading: DiskSpace | null };
   readonly delivered: [string, string][];
   readonly nodes: Map<string, HarnessNode>;
   readonly artifacts: artifacts.ArtifactContext;
   readonly temp: ReturnType<typeof build>["temp"];
   readonly records: ReturnType<typeof build>["records"];
   readonly authEnv: Record<string, string | undefined>;
+  readonly backendKeys: BackendKeys;
+  readonly loopbackToken: string;
 }
 
-export const tmpKey = (cid: string) => `20260925-${cid}`;
+const tmpKey = (cid: string) => `20260925-${cid}`;
 
 export async function buildRoutesApp(
   root: string,
@@ -59,6 +67,7 @@ export async function buildRoutesApp(
   const paths = layout(root);
   await mkdir(paths.DATA_DIR, { recursive: true });
   const state = { ready: true };
+  const space: { reading: DiskSpace | null } = { reading: null };
   const nodes = new Map<string, HarnessNode>();
   const node = (cid: string): HarnessNode => {
     const made: HarnessNode = {
@@ -74,7 +83,7 @@ export async function buildRoutesApp(
       },
       async releaseAttachment(aid) {
         const conv = records.get(cid);
-        const snap = conv ? collectionSnapshot(conv, temp.config) : null;
+        const snap = conv ? collectionSnapshot(conv, temp.paths) : null;
         if (this.reaping || snap === null) return false;
         return removeFile(snap.collection, cid, aid);
       },
@@ -106,10 +115,10 @@ export async function buildRoutesApp(
   };
   const reads = new SupervisorReads({
     claims,
-    config: temp.config,
+    paths: temp.paths,
   } as unknown as ReadsDeps);
   const artifactCtx: artifacts.ArtifactContext = {
-    artifactsDir: temp.config.paths.ARTIFACTS_DIR,
+    artifactsDir: temp.paths.ARTIFACTS_DIR,
     trashDir: paths.TRASH_DIR,
   };
   const delivered: [string, string][] = [];
@@ -120,7 +129,13 @@ export async function buildRoutesApp(
       });
   };
   const filesDeps: FilesRoutesDeps = {
-    themesFile: temp.config.paths.THEMES_FILE,
+    themesFile: temp.paths.THEMES_FILE,
+    imageCwd: async (cid) => {
+      const conv = records.get(cid);
+      return !conv || nodes.get(cid)?.reaping
+        ? null
+        : String(conv.workdir || root);
+    },
     requireActionReady,
     drafts,
     files: {
@@ -163,16 +178,29 @@ export async function buildRoutesApp(
     },
     nodes: { existing: (cid) => nodes.get(cid) ?? null },
     artifacts: artifactCtx,
+    uploadSpace: async () => space.reading ?? diskSpace(paths.DATA_DIR),
     mutateExternalStorage: (work) => work(),
     fenced: (work) => fenced(work),
-    deliverPlatformNote: async (owner, text) => {
-      delivered.push([owner, text]);
-    },
+    removeArtifact: (owner, id, expected) =>
+      artifacts.removeArtifact(
+        {
+          artifacts: artifactCtx,
+          mutateExternalStorage: (work) => work(),
+          deliverPlatformNote: async (owner, text) => {
+            delivered.push([owner, text]);
+          },
+        },
+        owner,
+        id,
+        expected,
+      ),
   };
   const router = new Router();
   registerFileRoutes(router, filesDeps);
   const sink = { write: () => {} };
   const authEnv = options.authEnv ?? {};
+  const backendKeys = new BackendKeys(paths.DATA_DIR);
+  const loopbackToken = await publishLoopbackToken(paths.DATA_DIR, 0);
   const handler = composeApp({
     router,
     logger: logger("http", sink),
@@ -187,7 +215,8 @@ export async function buildRoutesApp(
         principalsFile: join(paths.DATA_DIR, "principals.json"),
         tokenFile: null,
       }),
-      loopbackToken: await publishLoopbackToken(paths.DATA_DIR, 0),
+      backendKeys,
+      loopbackToken,
       serviceOwns: async () => false,
       logger: logger("web", sink),
     }),
@@ -198,11 +227,14 @@ export async function buildRoutesApp(
     router,
     root,
     state,
+    space,
     delivered,
     nodes,
     artifacts: artifactCtx,
     temp,
     records,
     authEnv,
+    backendKeys,
+    loopbackToken,
   };
 }

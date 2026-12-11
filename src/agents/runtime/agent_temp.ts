@@ -2,6 +2,7 @@
 // The scope hashes DATA_DIR; startup keeps live scratch until deletion.
 // RECURSE_TEMP_IN_DATA_DIR=1 survives container loss; TMPDIR stays local.
 // Startup migrates uploads before orphan sweeps; collection flock is async.
+import { homeBlob } from "./attachments";
 import { randomUUID } from "node:crypto";
 import {
   chmod,
@@ -17,23 +18,24 @@ import { join } from "node:path";
 import {
   AGENT_DRAFT_KEY_RE,
   AGENT_TEMP_KEY_RE,
-  type Config,
-} from "../../config";
+  agentTempLeaf,
+  type StatePaths,
+} from "../../state_paths";
+import { INSTANCE_TEMP_KEEP } from "../../local_dependencies";
 import * as runtimeLogging from "../../observability/runtime_logging";
 import * as startupMetrics from "../../observability/startup_metrics";
-import { slowSpan } from "../../observability/slow_span";
+import { slowSpan } from "../../observability/slow-span";
 import { flockExclusive } from "../../utils/flock";
-import { retireAll, retirePath, sweepTrash } from "../../utils/trash_sweep";
-import type {
-  ConversationRecord,
-  ConversationStore,
-} from "../conversation_store";
+import { retireAll, retirePath, sweepTrash } from "../../utils/trash-sweep";
+import type { ConversationRecord, ConversationStore } from "../storage";
 import type { AttachmentDrafts, DraftDirs } from "./attachment_drafts";
+import type { ConfigActions } from "./config_actions";
 import { AttachmentError, type Manifest } from "./attachments/base";
 import type { CropOperation } from "./attachments/crop";
 import * as publish from "./attachments/publish";
 import * as store from "./attachments/store";
 
+const KEEP: ReadonlySet<string> = new Set(Object.values(INSTANCE_TEMP_KEEP));
 const TEMP_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u;
 
 class TempValueError extends Error {
@@ -90,17 +92,15 @@ async function retireOrFalse(path: string, root: string): Promise<boolean> {
 }
 type Conversations = Pick<
   ConversationStore,
-  | "load"
-  | "save"
-  | "allConvs"
-  | "convRowExists"
-  | "withTitleGuard"
-  | "withMuteGuard"
-  | "withPermanentDeleteStateGuard"
+  "load" | "save" | "allConvs" | "convRowExists" | "withTitleGuard"
 >;
 
 export interface AgentTempDeps {
   conversations: Conversations;
+  configActions: Pick<
+    ConfigActions,
+    "withMuteGuard" | "withConfigurationMetadataGuard"
+  >;
   logger: runtimeLogging.RuntimeLogger;
   /** agent_nodes.owner_admits: whether the owner still admits file writes. */
   ownerAdmits(cid: string): boolean;
@@ -120,7 +120,7 @@ export interface AgentTempDeps {
   monotonic?: () => number;
 }
 
-export const TRASH_DRAIN_INTERVAL = 30.0;
+const TRASH_DRAIN_INTERVAL = 30.0;
 
 /** Scratch lifecycle for one instance; also the draft lifecycle's DraftDirs. */
 export class AgentTemp implements DraftDirs {
@@ -133,7 +133,7 @@ export class AgentTemp implements DraftDirs {
   private drainDue = false;
 
   constructor(
-    readonly config: Config,
+    readonly paths: StatePaths,
     private readonly deps: AgentTempDeps,
   ) {
     this.now = deps.now ?? (() => Date.now() / 1000);
@@ -148,9 +148,6 @@ export class AgentTemp implements DraftDirs {
   private get draftLifecycle(): AttachmentDrafts {
     if (!this.drafts) throw new Error("attachment drafts not attached");
     return this.drafts;
-  }
-  private get paths() {
-    return this.config.paths;
   }
 
   /** UTC day stamp scoping one temp directory generation. */
@@ -173,10 +170,10 @@ export class AgentTemp implements DraftDirs {
     ]);
     for (let attempt = 0; attempt < 10; attempt++) {
       const key = `${day}-${this.nonce()}`;
-      if (names.has(key) || names.has(this.config.agentTempLeaf(key))) continue;
+      if (names.has(key) || names.has(agentTempLeaf(this.paths, key))) continue;
       const path = join(
         this.paths.AGENT_TEMP_INSTANCE_DIR,
-        this.config.agentTempLeaf(key),
+        agentTempLeaf(this.paths, key),
       );
       if (
         this.paths.AGENT_TEMP_USES_SHORT_DEFAULT &&
@@ -204,18 +201,7 @@ export class AgentTemp implements DraftDirs {
   private tempLeaf(key: string): string {
     if (!ownedKey(key))
       throw new TempValueError("unsafe temporary-directory key");
-    return this.config.agentTempLeaf(key);
-  }
-
-  /** A conversation's persisted effective-cwd file, not created. */
-  workdirFile(tempKey: string): string {
-    if (!AGENT_TEMP_KEY_RE.test(tempKey))
-      throw new TempValueError("unsafe temporary-directory key");
-    return join(
-      this.paths.AGENT_TEMP_INSTANCE_DIR,
-      this.tempLeaf(tempKey),
-      "workdir.json",
-    );
+    return agentTempLeaf(this.paths, key);
   }
 
   // Create a temp root and its instance scope, both 0700; parents keep modes.
@@ -253,10 +239,9 @@ export class AgentTemp implements DraftDirs {
       const convs = this.deps.conversations;
       if ((options.persist ?? true) && convs.convRowExists(cid)) {
         // Invariant: Serialize a legacy row's one-time key assignment under
-        // title→mute. withMuteGuard takes only its own mute token; the title
-        // token is for the nested save.
+        // title → node → mute. Reuse the title token for the nested save.
         key = await convs.withTitleGuard(cid, (title) =>
-          convs.withMuteGuard(cid, async () => {
+          this.deps.configActions.withMuteGuard(cid, async () => {
             const current = convs.load(cid, { withPending: false });
             const currentKey = current?.tmp_key;
             if (
@@ -310,7 +295,7 @@ export class AgentTemp implements DraftDirs {
 
   /** Admit uploads under the delete-state guard; KeyError once fenced. */
   admitUploadsDir(cid: string, tempKey: string): Promise<string> {
-    return this.deps.conversations.withPermanentDeleteStateGuard(
+    return this.deps.configActions.withConfigurationMetadataGuard(
       cid,
       async () => {
         if (!this.deps.ownerAdmits(cid))
@@ -321,21 +306,46 @@ export class AgentTemp implements DraftDirs {
   }
 
   // Resolve one live conversation and store an upload; fails closed after reap.
+  // `held` wraps only resolving and committing, never the byte transfer.
   async addConversationUpload(
     cid: string,
-    data: Uint8Array,
+    data: publish.UploadSource,
     filename: string,
-    options: { now?: number; crop?: CropOperation } = {},
+    options: {
+      now?: number;
+      crop?: CropOperation;
+      held?: <T>(work: () => Promise<T>) => Promise<T>;
+    } = {},
   ): Promise<Manifest> {
-    const conv = this.deps.conversations.load(cid);
-    if (!conv || !this.deps.hasCollection(conv))
-      throw new TempKeyError("attachment owner not found");
-    const collection = await this.admitUploadsDir(cid, String(conv.tmp_key));
-    return publish.addUpload(collection, cid, data, filename, {
+    const held = options.held ?? ((work) => work());
+    const collection = await held(async () => {
+      const conv = this.deps.conversations.load(cid);
+      if (!conv || !this.deps.hasCollection(conv))
+        throw new TempKeyError("attachment owner not found");
+      return this.admitUploadsDir(cid, String(conv.tmp_key));
+    });
+    const publishOptions = {
       ...(this.deps.ids === undefined ? {} : { ids: this.deps.ids }),
       ...(options.now === undefined ? {} : { now: options.now }),
       ...(options.crop === undefined ? {} : { crop: options.crop }),
-    });
+    };
+    const staged = await publish.stageUpload(
+      collection,
+      cid,
+      data,
+      filename,
+      publishOptions,
+    );
+    try {
+      return await held(async () => {
+        const conv = this.deps.conversations.load(cid);
+        if (!conv || !this.deps.hasCollection(conv))
+          throw new TempKeyError("attachment owner not found");
+        return publish.commitUpload(staged, cid, publishOptions);
+      });
+    } finally {
+      await publish.discardUpload(staged);
+    }
   }
 
   /** Cancel a crop under the same owner admission fence as uploads. */
@@ -478,6 +488,14 @@ export class AgentTemp implements DraftDirs {
     try {
       if (!(await store.collectionIdentityMatches(collection, owner)))
         return [false, "file collection replaced during retirement"];
+      try {
+        const remote = homeBlob(collection, "");
+        if (remote && !(await remote.home.remove(remote.path, true)))
+          return [false, "uploads in the default environment were not removed"];
+      } catch (error) {
+        if (error instanceof AttachmentError) return [false, error.message];
+        throw error;
+      }
       let verified: boolean;
       try {
         verified = await this.renameTempKeyVerified(tempKey);
@@ -522,7 +540,7 @@ export class AgentTemp implements DraftDirs {
     const live = new Set<string>();
     const add = (key: string) => {
       live.add(key);
-      live.add(this.config.agentTempLeaf(key));
+      live.add(agentTempLeaf(this.paths, key));
     };
     for (const conv of conversations)
       if (typeof conv.tmp_key === "string") add(conv.tmp_key);
@@ -539,9 +557,7 @@ export class AgentTemp implements DraftDirs {
     if (names === null) return [0, 0];
     startupMetrics.count("temp_entries_scanned", names.length);
     const paths = names
-      .filter(
-        (name) => name !== this.paths.AGENT_TEMP_TRASH_NAME && !live.has(name),
-      )
+      .filter((name) => !KEEP.has(name) && !live.has(name))
       .map((name) => join(scope, name));
     return [names.length, await retireAll(paths, trashDir)];
   }

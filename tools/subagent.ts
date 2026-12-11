@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * create --title "short-name" [--effort 1-5] [--sibling | --remote <label>] [--taken-over] [--worktree <name> [--worktree-source <path>] [--commit <ref>]] "<task>"
+ * create --title "short-name" [--effort 1-6] [--sibling | --remote <label>] [--taken-over] [--worktree <name> [--worktree-source <path>] [--commit <ref>]] "<task>"
  *     Starts in your cwd and can't see your conversation: give it the complete
  *     task. Its final message comes back to you automatically. Creation can be
  *     slow; don't repeat a pending create. --sibling: under your parent.
@@ -18,7 +18,7 @@
  *     starts a turn. Reply to remote senders with the full id@label from their
  *     header. --interrupt stops the current turn first.
  * interrupt <id|id@label>
- *     Stops its turn and its background jobs.
+ *     Stops its turn; if it is idle, its background jobs.
  * status [<id|id@label> ...] [--subtree] [--json]
  * idle [<id|id@label>] [--wait S]
  *     Exit 0 if the subtree is idle; otherwise print busy ids and exit 1.
@@ -26,12 +26,13 @@
  * tail <id|id@label>
  * read <id@label> [--offset N] [--limit N]
  *     A remote agent's transcript. For local agents, read their transcript.txt.
- * search <query> [target] [--tree | --all] [--deleted] [--role <role>] [--limit N]
- *     Literal, case-insensitive search of full transcripts; defaults to yours.
- *     Runs until complete or the limit; interrupt to cancel. --deleted is slow
- *     across all deleted agents; prefer a target.
+ * search <query> [target] [--tree | --all] [--deleted] [--conversation | --role <role>] [--limit N]
+ *     Literal history search; current run excluded. --since/--until use UTC dates.
+ *     --or TEXT repeats; --cursor start enables pages, then use the returned cursor.
+ *     Scope first, filter roles, vary wording; read around hit offsets (read id@label
+ *     for remotes). --deleted is slow; prefer a target. Interrupt to cancel.
  * compact <id|id@label>
- * move <id> --to <parent-id>
+ * move <id> (--to <parent-id> | --top-level)
  * tag <id> [--add a,b] [--remove a,b]
  * rm <id|id@label> ...
  *     Deletes each agent and its subtree; one id at a time is safest.
@@ -48,8 +49,16 @@ import {
   resolveWorktreeSource,
   rootFromEnv,
 } from "./worktree.ts";
+import { findGit, gitMissing } from "../src/git_available";
 import { cleanTitle } from "../src/title_text";
-import { validBackendLabel } from "../src/backends/label";
+import {
+  agentTokenIn,
+  agentTokenPath,
+  findEnvironmentServer,
+  worktreesUnavailable,
+  worktreeRefusal,
+} from "../src/auth/agent_token";
+import { validBackendLabel } from "../src/shared/backend_label";
 import { toolHelp } from "./_help.ts";
 
 import {
@@ -61,7 +70,6 @@ import {
   pyTruthy,
   pythonStrip,
   renderWindow,
-  summarizeArgs,
   textBlocks,
   type JsonObject,
   type Row,
@@ -101,6 +109,60 @@ function apiHeaders(): Record<string, string> {
   return headers;
 }
 
+/** An agent's own token (auth/agent_token.ts), else the operator's server.json token. */
+function credential(published: unknown): string {
+  const agentId = process.env.RECURSE_AGENT_ID;
+  if (!agentId) return String(published);
+  let text = "";
+  try {
+    text = readFileSync(agentTokenPath(DATA, agentId), "utf8");
+  } catch {}
+  return (
+    agentTokenIn(text, agentId) ??
+    systemFailure(
+      `Agent ${agentId} has no Recurse token yet; it is written when the agent's first tool starts.`,
+    )
+  );
+}
+
+/** On an environment: its loopback port and this agent's token, from the agent's folder. */
+function environmentServer(): { port: number; token: string } | null {
+  const agentId = process.env.RECURSE_AGENT_ID;
+  if (!agentId) return null;
+  return findEnvironmentServer(
+    agentId,
+    // Compatibility: environments set up before the rename set only the old name.
+    process.env.RECURSE_ENVIRONMENT_AGENT_DIR ??
+      process.env.RECURSE_MACHINE_AGENT_DIR,
+    (path) => {
+      try {
+        return readFileSync(path, "utf8");
+      } catch {
+        return null;
+      }
+    },
+  );
+}
+
+/** The server's loopback port and this caller's token. */
+function server(): { port: unknown; token: string } {
+  const environment = environmentServer();
+  if (environment) return environment;
+  let published: unknown;
+  try {
+    published = jsonParse(readFileSync(join(DATA, "server.json"), "utf8"));
+  } catch {
+    systemFailure(
+      "No running instance found (server.json is missing). Start one with ./recurse <target> first.",
+    );
+  }
+  if (!isObject(published) || !published.port || !published.token)
+    systemFailure(
+      "No running instance found (server.json is missing). Start one with ./recurse <target> first.",
+    );
+  return { port: published.port, token: credential(published.token) };
+}
+
 async function api<T = JsonObject>(
   method: string,
   path: string,
@@ -110,26 +172,9 @@ async function api<T = JsonObject>(
   signal?: AbortSignal | null,
   maxResponseBytes?: number,
 ): Promise<T> {
-  let published: unknown;
-  try {
-    published = jsonParse(readFileSync(join(DATA, "server.json"), "utf8"));
-  } catch {
-    systemFailure(
-      "No running instance found (server.json is missing). Start one with ./recurse <target> first.",
-    );
-  }
-  if (!isObject(published))
-    systemFailure(
-      "No running instance found (server.json is missing). Start one with ./recurse <target> first.",
-    );
-  const port = published.port;
-  const token = published.token;
-  if (!port || !token)
-    systemFailure(
-      "No running instance found (server.json is missing). Start one with ./recurse <target> first.",
-    );
+  const { port, token } = server();
   const headers = apiHeaders();
-  headers["x-loopback-token"] = String(token);
+  headers["x-loopback-token"] = token;
   let response: Response;
   try {
     response = await fetch(`http://127.0.0.1:${port}${path}`, {
@@ -340,6 +385,8 @@ async function enterChildWorktree(
   commit?: string,
 ): Promise<string> {
   if (!name) parserFailure("create --worktree needs a name");
+  if ((await findGit()) === null)
+    throw new CliFailure(`${gitMissing("worktrees")}\n`);
   const cwd = process.cwd();
   let source: string;
   try {
@@ -396,6 +443,16 @@ async function waitForSpawn(
   }
 }
 
+/** The set a create granted, and the warning when it was narrowed. */
+function permissionLines(granted: JsonObject): string {
+  const warning = Array.isArray(granted.narrowed) ? granted.narrowed : [];
+  const name = granted.permissions;
+  if (typeof name !== "string" || (name === "permissive" && !warning.length))
+    return "";
+  const head = `Permissions: ${name}${warning.length ? ", narrowed" : ""}.\n`;
+  return head + warning.map((line) => `${String(line)}\n`).join("");
+}
+
 async function cmdCreate(parsed: Parsed, stdout: string): Promise<string> {
   const titleRaw = parsed.options.get("--title");
   const title = cleanTitle(titleRaw);
@@ -408,12 +465,20 @@ async function cmdCreate(parsed: Parsed, stdout: string): Promise<string> {
     if (parsed.options.has("--taken-over"))
       parserFailure("create", "--remote cannot be combined with --taken-over");
     if (
-      ["--sibling", "--worktree", "--worktree-source", "--commit"].some(
-        (flag) => parsed.options.has(flag),
-      )
+      ["--permissions", "--permissions-json"].some((f) => parsed.options.has(f))
+    )
+      parserFailure("create", "--remote uses the remote's own permissions");
+    if (
+      [
+        "--sibling",
+        "--worktree",
+        "--worktree-source",
+        "--commit",
+        "--environment",
+      ].some((flag) => parsed.options.has(flag))
     )
       parserFailure(
-        "--remote cannot be combined with sibling or worktree options",
+        "--remote cannot be combined with sibling, worktree or environment options",
       );
     const id = crypto.randomUUID().replaceAll("-", "").slice(0, 12);
     const target = `${id}@${remote}`;
@@ -441,6 +506,13 @@ async function cmdCreate(parsed: Parsed, stdout: string): Promise<string> {
   const cid = crypto.randomUUID().replaceAll("-", "").slice(0, 12);
   let workdir: string | null = null;
   const worktreeValue = parsed.options.get("--worktree");
+  const environment = parsed.options.get("--environment");
+  if (typeof worktreeValue === "string") {
+    // The server refuses a child placed off this environment.
+    const away = worktreesUnavailable(process.env);
+    if (away !== null)
+      throw new CliFailure(`create --worktree: ${worktreeRefusal(away)}\n`);
+  }
   if (typeof worktreeValue === "string")
     workdir = await enterChildWorktree(
       worktreeValue,
@@ -456,6 +528,7 @@ async function cmdCreate(parsed: Parsed, stdout: string): Promise<string> {
   };
   const takenOver = parsed.options.has("--taken-over");
   if (takenOver) req.taken_over = true;
+  if (typeof environment === "string") req.environment = environment;
   if (workdir !== null) req.workdir = workdir;
   if (sibling) {
     req.sibling = true;
@@ -464,8 +537,21 @@ async function cmdCreate(parsed: Parsed, stdout: string): Promise<string> {
   const effortRaw = parsed.options.get("--effort");
   const effort = typeof effortRaw === "string" ? Number(effortRaw) : undefined;
   if (effort !== undefined) req.effort = effort;
+  const named = parsed.options.get("--permissions");
+  const inline = parsed.options.get("--permissions-json");
+  if (typeof named === "string" && typeof inline === "string")
+    parserFailure("create", "pass either --permissions or --permissions-json");
+  if (typeof named === "string") req.permissions = named;
+  if (typeof inline === "string") {
+    try {
+      req.permissions_json = JSON.parse(inline);
+    } catch {
+      parserFailure("create", "--permissions-json must be JSON");
+    }
+  }
+  let granted: JsonObject = {};
   try {
-    await api("POST", "/api/conversations/spawn", req);
+    granted = await api("POST", "/api/conversations/spawn", req);
   } catch (error) {
     if (
       !(
@@ -481,8 +567,11 @@ async function cmdCreate(parsed: Parsed, stdout: string): Promise<string> {
   if (Number.isNaN(timeout)) timeout = SPAWN_WAIT_SECONDS;
   timeout = Math.min(Math.max(timeout, 0), 15);
   const outcome = await waitForSpawn(cid, timeout);
+  stdout += permissionLines(granted);
   const picked = effort ? ` at effort level ${effort}` : "";
-  const wtnote = workdir !== null ? ` in ${workdir}` : "";
+  const wtnote =
+    (workdir !== null ? ` in ${workdir}` : "") +
+    (typeof environment === "string" ? ` on ${environment}` : "");
   if (takenOver && outcome?.status !== "rejected")
     return `${stdout}Spawn ${outcome ? "accepted" : "queued"}: taken-over agent ${cid}${picked}${wtnote}; the operator controls it; its replies are not reported to you.\n`;
   if (outcome === null)
@@ -507,7 +596,8 @@ async function cmdSend(parsed: Parsed, stdout: string): Promise<string> {
   const [cid, message] = parsed.positional;
   if (cid!.includes("@")) {
     const [agent, label] = cid!.split("@");
-    const unconfirmed = `Not confirmed: the connection to ${label} dropped during delivery; the message may have arrived. Check \`subagent read ${agent}@${label}\` before resending.\n`;
+    const unconfirmed = (reason = "delivery could not be confirmed") =>
+      `Not confirmed: ${reason.replace(/\.$/, "")}; the message may have arrived. Check \`subagent read ${agent}@${label}\` before resending.\n`;
     let result: JsonObject;
     try {
       result = await api(
@@ -521,7 +611,7 @@ async function cmdSend(parsed: Parsed, stdout: string): Promise<string> {
         Array.from({ length: 200 }, (_, i) => 400 + i),
       );
     } catch {
-      return unconfirmed;
+      return unconfirmed();
     }
     if (typeof result.id !== "string")
       return `Failed: ${String(result.detail ?? "delivery refused").replace(/\.$/, "")}.\n`;
@@ -539,14 +629,17 @@ async function cmdSend(parsed: Parsed, stdout: string): Promise<string> {
           ),
         );
       } catch {
-        return unconfirmed;
+        return unconfirmed();
       }
       if (outcome.state === "delivered") return `Delivered to ${cid}.\n`;
       if (outcome.state === "failed" || outcome.state === "queued")
         return `${outcome.state === "failed" ? "Failed" : "Queued"}: ${String(outcome.reason).replace(/\.$/, "")}.\n`;
-      if (outcome.state === "unconfirmed") return unconfirmed;
+      if (outcome.state === "unconfirmed")
+        return unconfirmed(
+          String(outcome.reason ?? "delivery could not be confirmed"),
+        );
     }
-    return unconfirmed;
+    return unconfirmed();
   }
   try {
     await loadConv(cid!);
@@ -637,24 +730,30 @@ function descendantIds(
 
 async function cmdMove(parsed: Parsed, stdout: string): Promise<string> {
   const cid = parsed.positional[0]!;
-  const newParent = parsed.options.get("--to") as string;
+  const newParent = parsed.options.has("--top-level")
+    ? null
+    : (parsed.options.get("--to") as string);
   if (newParent === cid)
     throw new CliFailure("Cannot move an agent under itself.\n");
   const convs = await loadAllConvs();
   if (!convs.has(cid)) throw new CliFailure(`No such agent '${cid}'.\n`);
-  if (!convs.has(newParent))
+  if (newParent !== null && !convs.has(newParent))
     throw new CliFailure(`No such target agent '${newParent}'.\n`);
-  if (descendantIds(convs, cid).has(newParent)) {
+  if (newParent !== null && descendantIds(convs, cid).has(newParent)) {
     throw new CliFailure(
       `Cannot move '${cid}' under its own descendant '${newParent}' (would create a cycle).\n`,
     );
   }
-  if (convs.get(cid)!.parent === newParent)
-    return `${stdout}Agent ${cid} is already a child of ${newParent}; nothing to do.\n`;
+  if ((convs.get(cid)!.parent ?? null) === newParent)
+    return newParent === null
+      ? `${stdout}Agent ${cid} is already top-level; nothing to do.\n`
+      : `${stdout}Agent ${cid} is already a child of ${newParent}; nothing to do.\n`;
   await api("POST", `/api/conversations/${cid}/reparent`, {
     parent: newParent,
   });
-  return `${stdout}Move requested: agent ${cid} (and its subtree) will be re-parented under ${newParent}; its worktree is unchanged.\n`;
+  return newParent === null
+    ? `${stdout}Move requested: agent ${cid} (and its subtree) will become top-level; its worktree is unchanged.\n`
+    : `${stdout}Move requested: agent ${cid} (and its subtree) will be re-parented under ${newParent}; its worktree is unchanged.\n`;
 }
 
 async function cmdTag(parsed: Parsed, stdout: string): Promise<string> {
@@ -1082,13 +1181,15 @@ async function cmdRm(parsed: Parsed, stdout: string): Promise<string> {
       );
     }
   }
+  // Without WORKTREE_ROOT away from home, this environment has no worktrees.
+  const away = worktreesUnavailable(process.env) !== null;
   for (const cid of parsed.positional) {
     const backend = backendFor(cid);
     try {
       await api("DELETE", backend.path(`/api/conversations/${backend.id}`));
     } catch (error) {
       if (error instanceof CliFailure && error.message.includes("(404)")) {
-        if (!backend.remote)
+        if (!backend.remote && !away)
           requestReapSweep(rootFromEnv(process.env.WORKTREE_ROOT || DATA), [
             cid,
           ]);
@@ -1100,7 +1201,7 @@ async function cmdRm(parsed: Parsed, stdout: string): Promise<string> {
       }
       throw error;
     }
-    if (!backend.remote)
+    if (!backend.remote && !away)
       requestReapSweep(rootFromEnv(process.env.WORKTREE_ROOT || DATA), [
         cid,
         ...descendantIds(convs, cid),
@@ -1123,11 +1224,13 @@ async function cmdSearch(parsed: Parsed): Promise<Output> {
   const backend = target ? backendFor(target, true) : null;
   const query = new URLSearchParams({ q: parsed.positional[0]! });
   if (target) query.set("target", backend!.id);
-  for (const flag of ["--tree", "--all", "--deleted"])
+  for (const flag of ["--tree", "--all", "--deleted", "--conversation"])
     if (parsed.options.has(flag)) query.set(flag.slice(2), "true");
-  for (const flag of ["--role", "--limit"])
+  for (const flag of ["--role", "--limit", "--since", "--until", "--cursor"])
     if (parsed.options.has(flag))
       query.set(flag.slice(2), String(parsed.options.get(flag)));
+  for (const alternative of parsed.alternatives ?? [])
+    query.append("or", alternative);
   const path = `/api/subagent-tool/search?${query}`;
   const result = await api(
     "GET",
@@ -1138,6 +1241,16 @@ async function cmdSearch(parsed: Parsed): Promise<Output> {
   );
   if (!Array.isArray(result.hits))
     systemFailure("The running instance returned invalid search results.");
+  if (
+    (parsed.alternatives?.length ||
+      ["--conversation", "--since", "--until", "--cursor"].some((flag) =>
+        parsed.options.has(flag),
+      )) &&
+    result.filters_applied !== true
+  )
+    systemFailure(
+      "This backend cannot apply these search options; update it or use a plain literal search.",
+    );
   return {
     code: 0,
     stdout: result.hits
@@ -1164,16 +1277,32 @@ async function cmdSearch(parsed: Parsed): Promise<Output> {
           hit.time < 8640000000000000
             ? new Date(hit.time).toISOString()
             : "-";
-        return `${oneLine(hit.path, hit.path.length)}:${hit.line}: ${oneLine(hit.snippet, hit.snippet.length)} [${oneLine(agent, agent.length)} ${time} ${oneLine(hit.role, hit.role.length)}]\n`;
+        return `${oneLine(hit.path, hit.path.length)}:${hit.line}\n  agent=${oneLine(agent, agent.length)} role=${oneLine(hit.role, hit.role.length)} time=${time} offset=${hit.line}\n${oneLine(hit.snippet, hit.snippet.length)}\n`;
       })
       .join(""),
     stderr:
       (result.truncated
-        ? "Search truncated; narrow the query or scope.\n"
+        ? `Search cut at ${result.truncation === "byte_limit" ? "the byte limit" : result.truncation === "hit_limit" ? "the hit limit" : result.truncation === "agent_limit" ? "the per-agent limit" : "a result limit"}; narrow the query or scope.\n`
         : "") +
-      (Number(result.not_indexed) > 0
-        ? `${result.not_indexed} ${result.not_indexed === 1 ? "agent is" : "agents are"} not indexed yet; results are incomplete.\n`
-        : ""),
+      (typeof result.next_cursor === "string"
+        ? `Next page: repeat this search with --cursor ${oneLine(result.next_cursor, result.next_cursor.length)}\n`
+        : "") +
+      (Array.isArray(result.incomplete)
+        ? result.incomplete
+            .map((item) => {
+              if (!isObject(item) || typeof item.agent !== "string")
+                systemFailure(
+                  "The running instance returned invalid search coverage.",
+                );
+              const agent = backend?.remote
+                ? `${item.agent}${target!.slice(target!.lastIndexOf("@"))}`
+                : item.agent;
+              return `Incomplete: ${oneLine(agent, agent.length)} — ${item.reason === "missing" ? "transcript missing (not indexed)" : "transcript may be stale (catch-up pending)"}.\n`;
+            })
+            .join("")
+        : Number(result.not_indexed) > 0
+          ? `${result.not_indexed} agents not indexed yet; results are incomplete.\n`
+          : ""),
   };
 }
 
@@ -1210,8 +1339,10 @@ async function cmdRevive(parsed: Parsed, stdout: string): Promise<string> {
     throw new CliFailure([String(detail.message), ...lines, ""].join("\n"));
   }
   const where = result.parent ? `under ${String(result.parent)}` : "top level";
+  const on =
+    typeof result.environment === "string" ? ` on ${result.environment}` : "";
   const notes = Array.isArray(result.notes) ? result.notes.map(String) : [];
-  return `${stdout}Revived: agent ${String(result.id)} (${String(result.title ?? "")}) ${where} in ${String(result.workdir)}, with its history; it starts no turn until messaged.\n${notes.map((note) => `${note}\n`).join("")}`;
+  return `${stdout}Revived: agent ${String(result.id)} (${String(result.title ?? "")}) ${where} in ${String(result.workdir)}${on}, with its history; it starts no turn until messaged.\n${notes.map((note) => `${note}\n`).join("")}`;
 }
 
 async function execute(args: string[]): Promise<Output> {
@@ -1302,5 +1433,3 @@ async function main(): Promise<void> {
 }
 
 if (import.meta.main) await main();
-
-export { renderWindow, summarizeArgs, fmtElapsed, selectExchange };

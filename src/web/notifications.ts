@@ -1,23 +1,29 @@
-// Operator routes for agent-finished notification devices, under
-// /api/settings/ so request_auth refuses agent-marked requests; only the
-// VAPID public key is returned. Also serves the root-scope worker
-// (web/push-worker.ts) and the manifest iOS needs for Home Screen Web Push.
+// Operator notification routes refuse agent-marked requests and expose only the
+// VAPID public key. Also serves the root push worker and install manifest.
+// Standalone avoids cutout-sized jumps during live updates in installed
+// Android fullscreen apps, not seen in Chrome tabs.
 
 import { readFile } from "node:fs/promises";
-import { brandResponse, readBrand } from "../branding";
+import { brandResponse, defaultIconUrl, readBrand } from "../branding";
+import type { FrontendCache } from "./static";
 
 import {
   parseSubscription,
   PushSubscriptionError,
   type PushNotifications,
 } from "../push_notifications";
-import { jsonDictBody } from "./login";
+import { apiBody } from "./request";
 import { HttpError, jsonResponse, type Router } from "./router";
 
 export function registerNotificationRoutes(
   router: Router,
   push: Pick<PushNotifications, "publicKey" | "subscribe" | "unsubscribe">,
-  page: { workerSource: string; displayName: string; brandingFile?: string },
+  page: {
+    workerSource: string;
+    displayName: string;
+    brandingFile?: string;
+    frontend: Pick<FrontendCache, "snapshot">;
+  },
 ): void {
   let worker: Promise<string> | null = null;
   router.get("/push-worker.js", async () => {
@@ -32,56 +38,64 @@ export function registerNotificationRoutes(
       },
     });
   });
-  router.get("/manifest.webmanifest", async () => {
+  router.add(["GET", "HEAD"], "/manifest.webmanifest", async () => {
     const brand = brandResponse(
       page.brandingFile
         ? await readBrand(page.brandingFile)
         : { name: null, icon: null },
       page.displayName,
     );
-    return jsonResponse({
-      name: brand.name,
-      short_name: brand.name,
-      start_url: "/",
-      scope: "/",
-      display: "fullscreen",
-      icons: brand.icon
-        ? [
-            {
-              src: brand.icon,
-              sizes: "any",
-              type: brand.icon_type,
-              purpose: "any maskable",
-            },
-          ]
-        : [
-            {
-              src: "/static/brand/app-icon.svg",
-              sizes: "any",
-              type: "image/svg+xml",
-              purpose: "any",
-            },
-            ...[192, 512].flatMap((size) =>
-              ["any", "maskable"].map((purpose) => ({
-                src: `/static/brand/app-icon${purpose === "maskable" ? "-maskable" : ""}-${size}.png`,
-                sizes: `${size}x${size}`,
-                type: "image/png",
-                purpose,
-              })),
-            ),
-          ],
-    });
+    const [, assets] = await page.frontend.snapshot();
+    return jsonResponse(
+      {
+        name: brand.name,
+        short_name: brand.name,
+        start_url: "/",
+        scope: "/",
+        display: "standalone",
+        icons: brand.icon
+          ? [
+              {
+                src: brand.icon,
+                sizes: "any",
+                type: brand.icon_type,
+                purpose: "any maskable",
+              },
+            ]
+          : [
+              {
+                src: defaultIconUrl("app-icon.svg", assets),
+                sizes: "any",
+                type: "image/svg+xml",
+                purpose: "any",
+              },
+              ...[192, 512].flatMap((size) =>
+                ["any", "maskable"].map((purpose) => ({
+                  src: defaultIconUrl(
+                    `app-icon${purpose === "maskable" ? "-maskable" : ""}-${size}.png`,
+                    assets,
+                  ),
+                  sizes: `${size}x${size}`,
+                  type: "image/png",
+                  purpose,
+                })),
+              ),
+            ],
+      },
+      200,
+      { "cache-control": "no-cache" },
+    );
   });
   const refused = (error: unknown): never => {
     if (error instanceof PushSubscriptionError)
       throw new HttpError(422, error.message);
     throw new HttpError(503, "notification settings are unavailable");
   };
-  router.get("/api/settings/notifications", async () =>
-    jsonResponse({ public_key: await push.publicKey().catch(refused) }),
-  );
-  router.post("/api/settings/notifications/devices", async (ex) => {
-    const body = await jsonDictBody(ex);
+  router.api("GET /api/settings/notifications", async () => ({
+    public_key: await push.publicKey().catch(refused),
+  }));
+  router.api("POST /api/settings/notifications/devices", async (ex) => {
+    const body = await apiBody(ex);
     let origin = "";
     try {
       origin = new URL(ex.request.headers.get("origin") ?? "").origin;
@@ -91,13 +105,13 @@ export function registerNotificationRoutes(
     } catch (error) {
       refused(error);
     }
-    return jsonResponse({ subscribed: true });
+    return { subscribed: true };
   });
-  router.post("/api/settings/notifications/devices/remove", async (ex) => {
-    const endpoint = (await jsonDictBody(ex)).endpoint;
+  router.api("POST /api/settings/notifications/devices/remove", async (ex) => {
+    const endpoint = (await apiBody(ex)).endpoint;
     if (typeof endpoint !== "string")
       throw new HttpError(422, "endpoint required");
     await push.unsubscribe(endpoint).catch(refused);
-    return jsonResponse({ subscribed: false });
+    return { subscribed: false };
   });
 }

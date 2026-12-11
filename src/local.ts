@@ -1,12 +1,12 @@
 #!/usr/bin/env bun
 // ./recurse prepares setup; src/local.ts supervises HEAD or execs once/prebuilt
-// under the data lock. User Bun runs tools. Agent worktrees leave target
-// checkouts untouched. Isolation checks precede credentials/state; src/launcher
-// owns lifecycle/config.
+// under the data lock. Agent worktrees leave target checkouts untouched.
+// Isolation checks precede credentials/state; src/launcher owns lifecycle/config.
 import { realpath, stat } from "node:fs/promises";
 import { createServer } from "node:net";
 import { isAbsolute, join, resolve } from "node:path";
 import { ARTIFACT_PATHS } from "./build_stamp.cli";
+import { GitMissing } from "./git_available";
 import {
   RootError,
   preparePiAgentDir,
@@ -16,22 +16,24 @@ import {
   validateLaunchEnvironment,
   type Roots,
 } from "./local_roots";
+import { parseProxySignIn } from "./proxy_sign_in";
+import { parseTrustedProxies } from "./trusted_proxies";
 import { buildCurrentGeneration } from "./launcher/build.cli";
 import {
   HERE,
   exists,
   isDirectory,
-  prepareCodeSource,
+  prepareWorkingArea,
   repoUrl,
 } from "./launcher/git";
 import { acquireSupervisorLock, LOCK_FD_ENV } from "./launcher/lock.cli";
 import { Supervisor } from "./launcher/supervisor.cli";
 import { execReplacing, logError, say } from "./launcher/system";
 import { versionLine } from "./release";
-import { pyResolve } from "./workdir_git";
+import { pyResolve } from "./utils";
 
 export { HERE };
-export const BUN_MIN_VERSION = "1.4.0";
+const BUN_MIN_VERSION = "1.4.0";
 
 export const PREBUILT_ARTIFACTS = [
   "web/index.html",
@@ -44,14 +46,15 @@ export const PREBUILT_ARTIFACTS = [
   "src/extensions/extra/fff/fff_thread.worker.ts",
   "src/extensions/extra/mcp/mcp.ts",
   "src/extensions/extra/rtk/rtk.ts",
+  ".recurse/ripgrep/bin/rg",
 
   "src/auth/anthropic_oauth.ts",
   ...ARTIFACT_PATHS,
 ] as const;
 
-export const USAGE =
-  "usage: src/local.ts [-h] [--version] [--once] [--prebuilt] [repo]";
-export const HELP = `${USAGE}
+const USAGE =
+  "usage: src/local.ts [-h] [--version] [--once] [--prebuilt] [--default-environment LABEL] [repo]";
+const HELP = `${USAGE}
 
 Run Recurse locally. See the header of src/local.ts.
 
@@ -68,22 +71,51 @@ options:
   --prebuilt            serve installed artifacts without installs or
                         builds (a missing target clone is made once);
                         implies --once
+  --default-environment LABEL
+                        keep the data folder (memories, worktrees,
+                        scratch) in environment LABEL (a computer
+                        running ./recurse serve) and start top-level
+                        agents there (default: this computer); Settings
+                        never changes it
 
 commands of ./recurse (run before any setup):
   update                update this checkout in place on the channel it
                         was installed with (install.sh --update); a
-                        running supervisor rebuilds and restarts into it
+                        running supervisor rebuilds and restarts into it;
+                        unfinished turns resume after restart
   update --check        print the channel and the installed and available
                         versions; changes nothing
+  serve                 run this computer as a machine that Recurse
+                        servers dial (./recurse serve --help); open a
+                        folder named serve as ./serve
+  environment add|list|remove
+                        manage this server's environments
+                        (./recurse environment --help)
+  api-key add|list|revoke
+                        manage agent-tree API keys; add prints the key
+                        once (./recurse api-key --help)
+  share-link create|list|revoke
+                        manage share links that let guests read an agent
+                        subtree; create prints the link once
+                        (./recurse share-link --help)
+  export [--out FILE]   write this instance's data to one archive file
+  import ARCHIVE        read an archive into this stopped instance (dry
+                        run unless --apply); see export --help
 
-Bun ${BUN_MIN_VERSION} or newer runs the launcher and the server.
+environment:
+  RECURSE_READ_ONLY_SIGN_INS
+                        external auth.json used without writes or OAuth
+                        refresh; credentials need at least one hour left.
+                        Other Pi state stays under PI_CODING_AGENT_DIR.
+
+Run ./recurse to use the checkout's pinned Bun.
 `;
 
 /**
  * Minimal .env loader: `KEY=VALUE` lines, `#` comments, optional surrounding
  * quotes. Never overrides a variable already set in the real environment.
  */
-export async function loadDotenv(path: string): Promise<void> {
+async function loadDotenv(path: string): Promise<void> {
   let text: string;
   try {
     text = await Bun.file(path).text();
@@ -235,7 +267,7 @@ export async function validatePrebuiltArtifacts(
 }
 
 /** Resolve and prepare the persistent roots, then publish RECURSE_HOME. */
-export async function prepareLocalEnvironment(
+async function prepareLocalEnvironment(
   prepare: () => Promise<Roots> = async () => {
     const roots = resolveRoots();
     await preparePiAgentDir(roots);
@@ -267,19 +299,18 @@ export function bunGate(
         (actual[2] ?? 0) >= (minimum[2] ?? 0));
   if (supported) return;
   throw new RootError(
-    `Recurse needs Bun ${BUN_MIN_VERSION} or newer, but ${executable} ` +
-      `reports ${version || "no version"}; install Bun from ` +
-      "https://bun.sh/",
+    `Running Recurse directly requires Bun ${BUN_MIN_VERSION} or newer, but ${executable} ` +
+      `reports ${version || "no version"}. Run ./recurse from the checkout to use its pinned Bun.`,
   );
 }
 
-export interface MainDeps {
+interface MainDeps {
   validateLaunchEnvironment: typeof validateLaunchEnvironment;
   validateIsolatedEnvironment: typeof validateIsolatedEnvironment;
   validatePrebuiltArtifacts: () => Promise<void>;
   prepareLocalEnvironment: () => Promise<Roots>;
   resolveListenPort: (host: string) => Promise<number>;
-  prepareCodeSource: (dataDir: string) => Promise<[string, boolean]>;
+  prepareWorkingArea: (repoDir: string) => Promise<void>;
   buildCurrentGeneration: (
     codeDir: string,
     options: { managedReady: boolean },
@@ -299,7 +330,7 @@ export function mainDeps(): MainDeps {
     validatePrebuiltArtifacts: () => validatePrebuiltArtifacts(),
     prepareLocalEnvironment: () => prepareLocalEnvironment(),
     resolveListenPort,
-    prepareCodeSource: (dataDir) => prepareCodeSource(dataDir),
+    prepareWorkingArea: (repoDir) => prepareWorkingArea(repoDir),
     buildCurrentGeneration: (codeDir, options) =>
       buildCurrentGeneration(codeDir, options),
     async supervise(host, port, dataDir) {
@@ -324,7 +355,8 @@ export async function serveOnce(
   deps: MainDeps,
 ): Promise<void> {
   // Invariant: Setup owns cloning; prebuilt fresh state still needs a clone.
-  await deps.prepareCodeSource(process.env.CHAT_DATA_DIR!);
+  // Serving once never self-deploys, so it skips the self-deploy git probe.
+  await deps.prepareWorkingArea(join(process.env.CHAT_DATA_DIR!, "repo"));
   if (!prebuilt) {
     const managedReady = process.env.RECURSE_MANAGED_BUILD_READY === "1";
     delete process.env.RECURSE_MANAGED_BUILD_READY;
@@ -355,23 +387,42 @@ export async function serveOnce(
   );
 }
 
-export interface Args {
+interface Args {
   repo: string | null;
   once: boolean;
   prebuilt: boolean;
+  defaultEnvironment: string | null;
 }
 
 /** argparse's grammar: flags anywhere, at most one positional. */
-export function parseArgs(argv: readonly string[]): Args | "help" | "version" {
-  const args: Args = { repo: null, once: false, prebuilt: false };
+function parseArgs(argv: readonly string[]): Args | "help" | "version" {
+  const args: Args = {
+    repo: null,
+    once: false,
+    prebuilt: false,
+    defaultEnvironment: null,
+  };
   let positional = false;
-  for (const arg of argv) {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
     if (!positional && (arg === "-h" || arg === "--help")) return "help";
     if (!positional && arg === "--version") return "version";
     if (!positional && (arg === "--once" || arg === "--no-supervise"))
       args.once = true;
     else if (!positional && arg === "--prebuilt") args.prebuilt = true;
-    else if (!positional && arg === "--") positional = true;
+    // Compatibility: --default-environment is the flag's name before the rename.
+    else if (
+      !positional &&
+      (arg === "--default-environment" || arg === "--default-machine")
+    ) {
+      const label = argv[++i];
+      if (label === undefined || label.startsWith("-"))
+        throw new LauncherExit(
+          2,
+          `${USAGE}\nlocal.ts: error: --default-environment needs a label`,
+        );
+      args.defaultEnvironment = label;
+    } else if (!positional && arg === "--") positional = true;
     else if (!positional && arg.startsWith("-") && arg !== "-")
       throw new LauncherExit(
         2,
@@ -399,7 +450,10 @@ export async function main(
   argv: readonly string[] = process.argv.slice(2),
   deps: MainDeps = mainDeps(),
 ): Promise<void> {
-  const args = parseArgs(argv);
+  // `export` and `import` are launcher words, like `update` in ./recurse.
+  const transfer =
+    argv[0] === "export" || argv[0] === "import" ? argv[0] : null;
+  const args = parseArgs(transfer ? [] : argv);
   if (args === "help") {
     process.stdout.write(HELP);
     return;
@@ -408,6 +462,9 @@ export async function main(
     process.stdout.write(await versionLine());
     return;
   }
+  // The server (and each supervised restart) reads home from here.
+  if (args.defaultEnvironment !== null)
+    process.env.RECURSE_DEFAULT_ENVIRONMENT = args.defaultEnvironment;
   try {
     bunGate(deps.bunVersion);
     // Invariant: Validate isolation before dotenv and again after it can add
@@ -417,6 +474,8 @@ export async function main(
     if (envFile || !process.env.RECURSE_ISOLATED_ROOT)
       await loadDotenv(envFile || join(HERE, ".env"));
     deps.validateIsolatedEnvironment(process.env);
+    parseTrustedProxies(process.env.RECURSE_TRUSTED_PROXIES);
+    parseProxySignIn(process.env);
     if (args.prebuilt) await deps.validatePrebuiltArtifacts();
     await deps.prepareLocalEnvironment();
   } catch (error) {
@@ -442,6 +501,13 @@ export async function main(
   } catch (error) {
     logError("supervisor_data_dir_refused", error);
     throw new LauncherExit(2);
+  }
+  if (transfer) {
+    const { runTransfer } = await import("./transfer");
+    const name = process.env.CHAT_APP_NAME ?? "Recurse";
+    const code = await runTransfer(transfer, argv.slice(1), dataDir, name);
+    if (code) throw new LauncherExit(code);
+    return;
   }
   const host = process.env.HOST ?? "127.0.0.1";
   const port = await deps.resolveListenPort(host);
@@ -469,6 +535,10 @@ if (import.meta.main) {
     if (error instanceof LauncherExit) {
       if (error.message) process.stderr.write(`${error.message}\n`);
       process.exit(error.code);
+    }
+    if (error instanceof GitMissing) {
+      process.stderr.write(`[recurse] ${error.message}\n`);
+      process.exit(1);
     }
     logError("supervisor_failed", error);
     process.stderr.write(

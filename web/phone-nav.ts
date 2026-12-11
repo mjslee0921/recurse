@@ -2,8 +2,10 @@
 // entry above it. Seed that root for direct links, but never trap Back there.
 // Settings and full-screen panes keep their own steps above the conversation.
 import { $ } from "./dom.js";
+import { can } from "./access.js";
 import { BACK_ICON, MENU_ICON, NEW_ICON } from "./icons.js";
 import { embedded } from "./state.js";
+import type { FileTabDescriptor } from "./panes/file-tabs.js";
 import { sharedTrees } from "./shared-trees.js";
 import {
   agentLinkUrl,
@@ -22,7 +24,60 @@ const settings = $("#settings-btn")!;
 const menu = $("#menu-btn")!;
 const listActions = $("#agent-list-actions")!;
 let pendingSelection: { view: HistoryView; url: string } | null = null;
+let imageVisit: { writeSelection?: () => void } | null = null;
 let syncPaneSelection = () => {};
+let closeViewer: (() => void) | undefined;
+let viewerStep:
+  | { url: string; before: string; entry: string; current: boolean }
+  | undefined;
+
+function dismissOpenViewer(): void {
+  const close = closeViewer;
+  closeViewer = undefined;
+  close?.();
+}
+
+/** Dismiss on navigation everywhere; add a Back step only on top-level phones. */
+export function viewerHistoryDismiss(close: () => void): () => void {
+  closeViewer = close;
+  if (phoneNavigation() && window === window.top) {
+    const entry = { ...history.state, phoneViewer: true };
+    viewerStep = {
+      url: location.href,
+      before: JSON.stringify(history.state),
+      entry: JSON.stringify(entry),
+      current: true,
+    };
+    history.pushState(entry, "");
+  }
+  let dismissing = false;
+  return () => {
+    if (dismissing) return;
+    dismissing = true;
+    if (viewerStep?.current && history.state?.phoneViewer) history.back();
+    else dismissOpenViewer();
+  };
+}
+
+function consumesViewerTraversal(event: PopStateEvent): boolean {
+  dismissOpenViewer();
+  const step = viewerStep;
+  if (step?.url === location.href) {
+    const destination = JSON.stringify(event.state);
+    if (step.current && step.before === destination) {
+      step.current = false;
+      return true;
+    }
+    if (!step.current && step.entry === destination) {
+      // The closed viewer's Forward entry doesn't reopen the document.
+      step.current = true;
+      history.back();
+      return true;
+    }
+  }
+  viewerStep = undefined;
+  return false;
+}
 
 function sync(): void {
   const active = phoneNavigation();
@@ -51,9 +106,10 @@ function sync(): void {
   if (leavingList) menu.focus({ preventScroll: true });
   settings.classList.toggle("icon-btn", active);
   settings.classList.toggle("lg", active);
-  settings.setAttribute("aria-label", "Settings");
-  if (active) listActions.append(settings);
-  else sidebar.append(settings);
+  if (can("operate")) {
+    if (active) listActions.append(settings);
+    else $("#agent-list-foot")!.prepend(settings);
+  }
   dispatchEvent(new Event("recurse:phone-view"));
 }
 function seed(): void {
@@ -83,7 +139,9 @@ export function syncPhoneSelection(
   seed();
   if (pendingSelection || (phoneListEntry() && correction)) return true;
   const layers =
-    Number(history.state?.settings || 0) + Number(!!history.state?.phonePane);
+    Number(history.state?.settings || 0) +
+    paneDepth() +
+    (history.state?.artifactView?.depth || 0);
   if (!correction && layers) {
     pendingSelection = { view, url };
     history.go(-layers - Number(!phoneListEntry()));
@@ -92,6 +150,7 @@ export function syncPhoneSelection(
   const {
     settings: _settings,
     phonePane: _pane,
+    artifactView: _artifact,
     ...base
   } = history.state ?? {};
   const next = {
@@ -105,11 +164,72 @@ export function syncPhoneSelection(
   return true;
 }
 
-$("#new-list")!.innerHTML = NEW_ICON;
-$("#new-list")!.hidden = sharedTrees !== null;
-$("#new-list")!.onclick = () => $("#new-top")!.click();
-/** A phone pane closes before the conversation's Back step. */
-export function installPhonePaneHistory(close: () => void): void {
+if (!can("operate")) $("#new-list")!.remove();
+else {
+  $("#new-list")!.innerHTML = NEW_ICON;
+  $("#new-list")!.hidden = sharedTrees !== null;
+  $("#new-list")!.onclick = () => $("#new-top")!.click();
+}
+function paneDepth(): number {
+  const pane = history.state?.phonePane;
+  return pane &&
+    typeof pane === "object" &&
+    Number.isSafeInteger(pane.depth) &&
+    pane.depth > 0
+    ? pane.depth
+    : Number(!!pane);
+}
+
+/** Pop the image and any phone pane steps the conversation is leaving. */
+export function popImageVisitHistory(): void {
+  const panes =
+    phoneNavigation() && history.state?.phonePane && !history.state?.settings
+      ? paneDepth() + (history.state?.artifactView?.depth || 0)
+      : 0;
+  imageVisit = {};
+  history.go(-1 - panes);
+}
+
+/** Write the selection only after its outgoing image and pane have popped. */
+export function deferImageVisitSelectionHistory(write: () => void): boolean {
+  if (!imageVisit) return false;
+  imageVisit.writeSelection = write;
+  return true;
+}
+
+/** Linked files add a Back step above the currently open phone pane. */
+export function openLinkedPhonePane(
+  id: string,
+  previous: string | null,
+  open: () => boolean,
+  describe: (id: string) => FileTabDescriptor | undefined,
+): boolean {
+  const nested = phoneNavigation() && previous && history.state?.phonePane;
+  const depth = paneDepth();
+  const prior = {
+    ...history.state,
+    phonePane: {
+      id: previous,
+      depth,
+      file: previous ? describe(previous) : undefined,
+    },
+  };
+  if (!open()) return false;
+  if (nested && previous !== id) {
+    history.replaceState(prior, "");
+    history.pushState(
+      { ...prior, phonePane: { id, depth: depth + 1, file: describe(id) } },
+      "",
+    );
+  }
+  return true;
+}
+
+/** Back closes the phone pane first; a refused close restores its entry. */
+export function installPhonePaneHistory(
+  close: () => boolean,
+  restore: (id: string, file?: unknown) => boolean | null,
+): void {
   const panes = $("#panes")!;
   let wasOpen = false;
   let paneUrl = "";
@@ -119,10 +239,18 @@ export function installPhonePaneHistory(close: () => void): void {
     if (open === wasOpen) return;
     wasOpen = open;
     if (open) paneUrl = location.href;
+    const saved = history.state?.phonePane;
+    if (open && saved?.file) restore(saved.id, saved.file);
     if (open && !history.state?.phonePane)
       history.pushState({ ...history.state, phonePane: true }, "");
-    else if (!open && history.state?.phonePane && !history.state?.settings)
-      history.back();
+    else if (
+      !open &&
+      !pendingSelection &&
+      !imageVisit &&
+      history.state?.phonePane &&
+      !history.state?.settings
+    )
+      history.go(-paneDepth() - (history.state?.artifactView?.depth || 0));
   };
   syncPaneSelection = () => {
     wasOpen = false;
@@ -133,11 +261,27 @@ export function installPhonePaneHistory(close: () => void): void {
     attributeFilter: ["class"],
   });
   addEventListener("popstate", () => {
+    const pane = history.state?.phonePane;
+    if (pane) paneUrl = location.href;
+    if (
+      phoneNavigation() &&
+      pane &&
+      typeof pane === "object" &&
+      typeof pane.id === "string"
+    ) {
+      const restored = restore(pane.id, pane.file);
+      if (restored === null) history.back();
+      else if (!restored) history.forward();
+      return;
+    }
     if (wasOpen && !history.state?.phonePane) {
       wasOpen = false;
       if (location.href !== paneUrl && readArtifactLink(location.hash))
         observe();
-      else close();
+      else if (!close()) {
+        wasOpen = true;
+        history.forward();
+      }
     }
   });
 }
@@ -145,7 +289,17 @@ phone.addEventListener("change", () => {
   seed();
   sync();
 });
-addEventListener("popstate", () => {
+window.addEventListener("popstate", (event) => {
+  if (imageVisit) {
+    const { writeSelection } = imageVisit;
+    imageVisit = null;
+    writeSelection?.();
+    syncPaneSelection();
+  }
+  if (consumesViewerTraversal(event)) {
+    event.stopImmediatePropagation();
+    return;
+  }
   if (pendingSelection) {
     const { view, url } = pendingSelection;
     pendingSelection = null;

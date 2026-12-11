@@ -13,12 +13,14 @@ import {
 } from "../../src/observability/runtime_logging";
 import { composeApp, startServer, type RunningServer } from "../../src/server";
 import { registerLoginRoutes } from "../../src/web/login";
+import { registerTwoFactorRoutes } from "../../src/web/two_factor";
 import {
   LoginThrottle,
   publishLoopbackToken,
   requestAuth,
 } from "../../src/web/request_auth";
 import { jsonResponse, Router, type Exchange } from "../../src/web/router";
+import type { TrustedProxies } from "../../src/trusted_proxies";
 import spec from "./fixtures/http_auth/app.json";
 
 export interface AuthApp {
@@ -51,12 +53,13 @@ export async function buildAuthApp(
   options: {
     sleep?: (seconds: number) => Promise<void>;
     now?: () => number;
+    passwordQueued?: () => void;
     backendKeys?: boolean;
     extraRoutes?: (router: Router) => void;
     port?: number;
-    tailscaleSocket?: string;
-    tailscaleLogin?: string;
-    forwardedAllowIps?: readonly string[];
+    host?: string;
+    trustedProxies?: TrustedProxies;
+    agentToken?: (token: string) => Promise<string | null>;
   } = {},
 ): Promise<AuthApp> {
   await mkdir(dataDir, { recursive: true });
@@ -80,7 +83,14 @@ export async function buildAuthApp(
   const env: Record<string, string | undefined> = { ...envCreds };
   const records: RuntimeLogRecord[] = [];
   const sink: LogSink = { write: (record) => void records.push(record) };
-  const operator = new OperatorAuth({
+  class ObservedOperatorAuth extends OperatorAuth {
+    override withPasswordLock<T>(work: () => Promise<T>): Promise<T> {
+      const pending = super.withPasswordLock(work);
+      options.passwordQueued?.();
+      return pending;
+    }
+  }
+  const operator = new ObservedOperatorAuth({
     authFile: join(dataDir, "auth.json"),
     env,
     displayName: "Recurse",
@@ -93,21 +103,17 @@ export async function buildAuthApp(
   const backendKeys = options.backendKeys
     ? new BackendKeys(dataDir)
     : undefined;
-  if (backendKeys)
-    registerBackendKeyRoutes(router, {
-      operator,
-      throttle,
-      logger: web,
-      sleep: options.sleep,
-      backendKeys,
-    });
-  registerLoginRoutes(router, {
+  const loginDeps = {
     backendKeys,
     operator,
     throttle,
     logger: web,
     sleep: options.sleep,
-  });
+  };
+  if (backendKeys)
+    registerBackendKeyRoutes(router, { ...loginDeps, backendKeys });
+  registerTwoFactorRoutes(router, loginDeps);
+  registerLoginRoutes(router, loginDeps);
   const calls = { count: 0 };
   options.extraRoutes?.(router);
   for (const [methods, template] of spec.routes as [string[], string][])
@@ -120,7 +126,8 @@ export async function buildAuthApp(
     logger: logger("http", sink),
     summaryInterval: 0,
     auth: requestAuth({
-      tailscaleLogin: options.tailscaleLogin,
+      agentToken: options.agentToken,
+      trustedProxies: options.trustedProxies,
       backendKeys,
       operator,
       service: new ServiceAuth({
@@ -137,8 +144,8 @@ export async function buildAuthApp(
     handler,
     logger: web,
     port: options.port,
-    tailscaleSocket: options.tailscaleSocket,
-    forwardedAllowIps: options.forwardedAllowIps,
+    host: options.host,
+    trustedProxies: options.trustedProxies,
   });
   return { running, router, operator, throttle, env, envCreds, records, calls };
 }

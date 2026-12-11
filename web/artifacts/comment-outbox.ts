@@ -1,24 +1,21 @@
 // Comments persist before the viewer closes, with crops and idempotency keys.
-// comment-lock.ts serializes upload/send/discard across tabs even on HTTP,
+// send-lock.ts serializes upload/send/discard across tabs even on HTTP,
 // without a lease expiring and exposing a paused send's crops to deletion.
 // Crop identity and recipient stay fixed; saved bytes are indexed by send.
+import { askToConfirm } from "../confirm-dialog.js";
 import { html, type TemplateResult } from "lit";
-import {
-  backendFor,
-  parseConversationId,
-  resolveUrl,
-} from "../backends/backend.js";
+import { backendFor, resolveUrl } from "../backends/backend.js";
+import { parseConversationId } from "../backends/conversation-id/index.js";
 import { state } from "../state.js";
-import { paint } from "../conversation/thread.js";
+import { addOptimisticPending, paint } from "../conversation/thread.js";
 import {
   deliverQueuedOperatorMessage,
   startOperatorSend,
 } from "../conversation/operator-send.js";
-import { addOptimisticPending } from "../pending-queue.js";
 import { refreshConv } from "../conversation/fetch.js";
 import { uploadBlob, type PreparedCrop } from "./comment-crops.js";
 import { readCrop, removeCrop, saveCrop } from "./crop-store.js";
-import { withCommentLock } from "./comment-lock.js";
+import { withBrowserSendLock } from "./send-lock/index.js";
 
 interface Crop {
   token: string;
@@ -27,7 +24,7 @@ interface Crop {
   expires?: number;
   url?: string;
 }
-export interface CommentSend {
+interface CommentSend {
   recipient: string;
   text: string;
   snapshot: string;
@@ -195,7 +192,7 @@ function observeLock(send: Send, key: string): void {
   send.failed = false;
   let activity: string | undefined;
   let acquired = false;
-  void withCommentLock(key, async () => {
+  void withBrowserSendLock(key, async () => {
     acquired = true;
     try {
       const data: unknown = JSON.parse(localStorage.getItem(key) || "null");
@@ -281,7 +278,7 @@ addEventListener("storage", (event: StorageEvent) => {
     scheduleRestore(true);
   if (event.key?.startsWith(PREFIX)) reconcile(event.key);
   else if (event.key === null)
-    for (const send of [...sends]) reconcile(PREFIX + send.data.clientId);
+    for (const send of sends.slice()) reconcile(PREFIX + send.data.clientId);
 });
 /** Whether browser-only comments are still sending or need retry. */
 export function hasCommentSends(): boolean {
@@ -304,12 +301,18 @@ async function deleteUploads(send: Send): Promise<void> {
         throw new Error("Invalid crop URL");
       send.checkLock?.();
       const cid = parseConversationId(recipient).cid;
-      const path = crop.key
-        ? `/api/conversations/${encodeURIComponent(cid)}/attachment-crops/${crop.key}?expires=${crop.expires}`
-        : `${crop.url}?owner=${encodeURIComponent(cid)}`;
-      const response = await backendFor(recipient).api(path, {
-        method: "DELETE",
-      });
+      const backend = backendFor(recipient);
+      const response = crop.key
+        ? await backend.call(
+            "DELETE /api/conversations/{cid}/attachment-crops/{key}",
+            {
+              params: { cid, key: crop.key },
+              query: { expires: String(crop.expires) },
+            },
+          )
+        : await backend.api(`${crop.url}?owner=${encodeURIComponent(cid)}`, {
+            method: "DELETE",
+          });
       if (!response.ok && (crop.key || response.status !== 404))
         throw new Error("Crop cleanup failed");
     }),
@@ -352,7 +355,7 @@ async function withSendLock(
       persist(send);
       await work();
     };
-    await withCommentLock(PREFIX + send.data.clientId, locked);
+    await withBrowserSendLock(PREFIX + send.data.clientId, locked);
   } catch {
     send.failed = true;
   } finally {
@@ -371,11 +374,14 @@ async function discard(send: Send, ask = true): Promise<void> {
   const confirmedDeliveryMode = send.data.deliveryMode;
   if (
     ask &&
-    !confirm(
-      confirmedDeliveryMode
+    (!(await askToConfirm({
+      title: confirmedDeliveryMode
         ? "Delivery may have succeeded. Discard this retry?"
         : "Discard these comments?",
-    )
+      keep: "Keep comments",
+      confirm: "Discard",
+    })) ||
+      send.busy)
   )
     return;
   await withSendLock(send, async () => {
@@ -412,14 +418,13 @@ async function attempt(send: Send, withoutImages = false): Promise<void> {
       let serverNow = 0;
       if (data.crops.some((crop) => !crop.url)) {
         const cid = parseConversationId(data.recipient).cid;
-        const response = await backendFor(data.recipient).api(
-          `/api/conversations/${encodeURIComponent(cid)}/attachment-crops`,
+        const response = await backendFor(data.recipient).call(
+          "GET /api/conversations/{cid}/attachment-crops",
+          { params: { cid } },
         );
         if (!response.ok) throw new Error("Crop recovery unavailable");
-        const capability = (await response.json()) as {
-          idempotent?: boolean;
-          now?: number;
-        };
+        const capability: { idempotent?: boolean; now?: number } =
+          await response.json();
         send.checkLock?.();
         if (
           capability.idempotent !== true ||
@@ -452,9 +457,12 @@ async function attempt(send: Send, withoutImages = false): Promise<void> {
           }
           if (crop.key && crop.expires! <= serverNow) {
             const cid = parseConversationId(data.recipient).cid;
-            const cancelled = await backendFor(data.recipient).api(
-              `/api/conversations/${encodeURIComponent(cid)}/attachment-crops/${crop.key}?expires=${crop.expires}`,
-              { method: "DELETE" },
+            const cancelled = await backendFor(data.recipient).call(
+              "DELETE /api/conversations/{cid}/attachment-crops/{key}",
+              {
+                params: { cid, key: crop.key },
+                query: { expires: String(crop.expires) },
+              },
             );
             send.checkLock?.();
             if (!cancelled.ok) throw new Error("Expired crop cleanup failed");

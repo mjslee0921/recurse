@@ -5,7 +5,7 @@
 import type { TreeNode } from "./types.js";
 import { descendantIds } from "./selection.js";
 
-export type ReparentReason =
+type ReparentReason =
   | "ok"
   | "noop"
   | "missing-source"
@@ -16,9 +16,10 @@ export type ReparentReason =
 export function reparentValidity(
   nodes: Record<string, TreeNode>,
   sourceId: string,
-  targetId: string,
+  targetId: string | null,
 ): ReparentReason {
   if (!sourceId || !nodes[sourceId]) return "missing-source";
+  if (targetId === null) return nodes[sourceId].parent === null ? "noop" : "ok";
   if (!targetId || !nodes[targetId]) return "missing-target";
   if (targetId === sourceId) return "self";
   if (descendantIds(nodes, sourceId).includes(targetId)) return "descendant";
@@ -26,22 +27,12 @@ export function reparentValidity(
   return "ok";
 }
 
-// A target the source can actually be dropped onto and moved (excludes noop:
-// dropping onto the current parent is not an error, but highlights nothing).
-export function isValidDropTarget(
-  nodes: Record<string, TreeNode>,
-  sourceId: string,
-  targetId: string,
-): boolean {
-  return reparentValidity(nodes, sourceId, targetId) === "ok";
-}
-
 // Whether a drop should be accepted at all (a no-op counts: releasing on the
 // current parent quietly does nothing rather than reporting an error).
 export function canDrop(
   nodes: Record<string, TreeNode>,
   sourceId: string,
-  targetId: string,
+  targetId: string | null,
 ): boolean {
   const reason = reparentValidity(nodes, sourceId, targetId);
   return reason === "ok" || reason === "noop";

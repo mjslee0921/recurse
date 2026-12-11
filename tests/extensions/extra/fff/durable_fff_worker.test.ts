@@ -1,5 +1,7 @@
+import { readFileSync } from "node:fs";
 import { expect, test } from "bun:test";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import type { RemoteProcess } from "@earendil-works/pi-env";
 import {
   mkdtemp,
   mkdir,
@@ -16,7 +18,6 @@ import { FffWorker } from "../../../../src/extensions/extra/fff/fff_worker.ts";
 import { createFffExtension } from "../../../../src/extensions/extra/fff/fff.ts";
 import {
   fauxHost,
-  lifecycle,
   until,
 } from "../../../backend/fixtures/durable_host/host.ts";
 
@@ -27,7 +28,7 @@ const flags = (root: string, key: string) => ({
   "fff-history-db": path.join(root, `h-${key}`),
 });
 const threadOf = (service: FffWorker) =>
-  (service as unknown as { child: ReturnType<typeof Bun.spawn> }).child;
+  (service as unknown as { child: RemoteProcess }).child;
 
 async function fixture(run: (root: string) => Promise<void>) {
   const root = await mkdtemp(path.join(os.tmpdir(), "fff-worker-"));
@@ -271,6 +272,64 @@ test.skipIf(process.platform !== "linux")(
   60000,
 );
 
+// Regression: #3401 idle conversations must not retain an unbounded number of indexes.
+test.skipIf(process.platform !== "linux")(
+  "idle index retention is bounded across conversations and evicted tools reopen",
+  () =>
+    fixture(async (root) => {
+      const service = new FffWorker();
+      const bundles: Awaited<ReturnType<FffWorker["open"]>>[] = [];
+      const roots: string[] = [];
+      const search = (index: number) =>
+        bundles[index]!.definitions.find(
+          (tool) => tool.name === "find",
+        )!.execute(
+          "retention",
+          { pattern: "*.txt" },
+          undefined,
+          undefined,
+          ctx(roots[index]!),
+        );
+      const retained = async () =>
+        (await readFile(`/proc/${threadOf(service).pid}/maps`, "utf8"))
+          .split("\n")
+          .filter((line) => line.includes(root) && line.endsWith("/data.mdb"))
+          .map((line) => line.slice(line.indexOf(root)));
+      try {
+        for (let index = 0; index < 12; index++) {
+          const cwd = path.join(root, `workspace-${index}`);
+          await mkdir(cwd);
+          await writeFile(path.join(cwd, "first.txt"), "needle\n");
+          roots.push(cwd);
+          bundles.push(await service.open(cwd, flags(root, String(index))));
+          expect((await search(index)).details).toMatchObject({
+            totalFiles: 1,
+          });
+        }
+        expect(await retained()).toHaveLength(16);
+        expect(await retained()).not.toContain(path.join(root, "f-0/data.mdb"));
+        expect(await retained()).toContain(path.join(root, "f-11/data.mdb"));
+        await writeFile(path.join(roots[0]!, "second.txt"), "needle\n");
+        expect((await search(0)).details).toMatchObject({ totalFiles: 2 });
+        expect(await retained()).toHaveLength(16);
+        expect(await retained()).toContain(path.join(root, "f-0/data.mdb"));
+        const results = await Promise.all(
+          roots.map((_, index) => search(index)),
+        );
+        expect(results.map((result) => result.details)).toEqual(
+          roots.map((_, index) =>
+            expect.objectContaining({ totalFiles: index === 0 ? 2 : 1 }),
+          ),
+        );
+        expect(await retained()).toHaveLength(16);
+        await Promise.all(bundles.map((bundle) => bundle.close()));
+        expect(await retained()).toEqual([]);
+      } finally {
+        await service.close();
+      }
+    }),
+);
+
 // Regression: #3036 repeated searches must reuse indexes instead of rescanning.
 test("main and external indexes reuse snapshots until the refresh interval", () =>
   fixture(async (root) => {
@@ -511,7 +570,7 @@ test.each([
   }),
 );
 
-// Regression: #3058 native crashes must not kill the host or poison later searches.
+// Regression: #3058 native crashes must not kill the host; #3858 core dumps must not delay recovery.
 test(
   "SIGBUS rejects pending search; the host survives and the same connection restarts",
   () =>
@@ -522,13 +581,15 @@ test(
       try {
         const bundle = await service.open(root, flags(root, "crash"));
         const child = threadOf(service);
-        expect(lifecycle.ownedHandle(child)).not.toBeNull();
-        expect(
-          lifecycle.rows.get(lifecycle.ownedHandle(child)!.recordId),
-        ).toMatchObject({
-          kind: "file-search",
-          cid: null,
-        });
+        const stat = readFileSync(`/proc/${child.pid}/stat`, "utf8");
+        const parent = stat.split(") ")[1]!.split(" ")[1];
+        expect(readFileSync(`/proc/${parent}/cmdline`, "utf8")).toContain(
+          "pi-env",
+        );
+        if (process.platform === "linux")
+          expect(readFileSync(`/proc/${child.pid}/limits`, "utf8")).toMatch(
+            /^Max core file size\s+0\s+0\s/m,
+          );
         const grep = bundle.definitions.find((tool) => tool.name === "grep")!;
         process.kill(child.pid, "SIGSTOP");
         const search = () =>
@@ -552,7 +613,7 @@ test(
           if (result.status === "rejected")
             expect(result.reason.message).toBe("File search crashed; retry");
         }
-        expect(child.signalCode).toBe("SIGBUS");
+        expect(await child.exited).toBe(128 + os.constants.signals.SIGBUS);
         const startupAbort = new AbortController();
         let startupResult: string | undefined;
         const startup = grep
@@ -571,6 +632,7 @@ test(
               startupResult = error.message;
             },
           );
+        await until(() => ![undefined, child].includes(threadOf(service)));
         const replacement = threadOf(service);
         process.kill(replacement.pid, "SIGSTOP");
         try {
@@ -617,7 +679,7 @@ test(
         ]);
         expect(threadOf(service).pid).not.toBe(child.pid);
         const restarted = threadOf(service);
-        restarted.disconnect();
+        restarted.closeStdin();
         await restarted.exited;
         expect(() => process.kill(-restarted.pid, 0)).toThrow();
         expect((await search()).content).toEqual([
@@ -626,7 +688,6 @@ test(
         const finalChild = threadOf(service);
         await host.close();
         expect(() => process.kill(-finalChild.pid, 0)).toThrow();
-        expect(lifecycle.ownedHandle(finalChild)).toBeNull();
       } finally {
         await host.close();
       }

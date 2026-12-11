@@ -1,193 +1,187 @@
 # Browser app
 
-The browser app is strict TypeScript. The build bundles [app.ts](app.ts) and,
-separately, [sidebar-worker.ts](sidebar-worker.ts), the worker that runs
-sidebar scripts;
-[index.html](index.html) loads the page shell and built assets. The server owns
-durable conversation state; the browser holds view state and unsent drafts.
-[conversation/poll.ts](conversation/poll.ts) reads the tree and the open
-conversation and subscribes to its live updates.
+[index.html](index.html) maps the unversioned entry URL to the served build
+before preloading any modules, so a lazy chunk cannot resolve the entry to a
+second URL. The [browser build](../src/launcher/build.cli.ts) bundles [app.ts](app.ts), [sidebar-worker.ts](sidebar-worker.ts) and
+[document-preview.worker.ts](document-preview.worker.ts). [sidebar/script.ts](sidebar/script.ts)
+starts `/static/sidebar-worker.js`; [the server](../src/web/notifications.ts)
+serves [push-worker.ts](push-worker.ts) at `/push-worker.js`.
 
-**Source files:**
+A failed desktop windows load leaves Chat usable and asks the shared
+[connection monitor](connection.ts) to check for an update. The fallback
+reload action uses the same unsent-work guard as automatic updates.
 
-- [conversation/](conversation/) and [thread-render.ts](thread-render.ts)
-  render conversations; [composer.ts](composer.ts), [composer/](composer/)
-  and [attachments.ts](attachments.ts) send input and uploads.
-- [sidebar.ts](sidebar.ts), [deep-link.ts](deep-link.ts) and
-  [agent-finder.ts](agent-finder.ts) navigate the agent tree.
-  [sidebar/](sidebar/) groups local and remote top-level rows into sections with row and
-  section actions, using the instance's sidebar script
-  ([sidebar/script.ts](sidebar/script.ts)) or the built-in
-  [sidebar/default_sidebar.js](sidebar/default_sidebar.js) (Inbox, Active and
-  Archive).
-- [panes.ts](panes.ts), [artifacts/](artifacts/), [files.ts](files.ts) and
-  [diff.ts](diff.ts) provide side panels. [side-pane.ts](side-pane.ts) displays
-  read-only side conversations.
-- [models.ts](models.ts), [settings.ts](settings.ts) and [settings/](settings/)
-  configure the app; [keymap.ts](keymap.ts) handles keyboard controls.
-- [api.ts](api.ts), [backends/](backends/) and [connection.ts](connection.ts)
-  handle requests and connection state. [prompt.ts](prompt.ts) shows captured
-  model requests.
+## Source files
 
-## Views and connections
+- Chat: [conversation](conversation/README.md), [composer](composer/README.md),
+  [thread rendering](thread-render/README.md), [thread scrolling](thread-scroll/README.md),
+  [held rows](row-thread-state/README.md), [pending queue](pending-queue/README.md),
+  [conversation UI state](conversation-ui-state/), [context](context/),
+  [stop control](stop-control/), [uploads](attachments.ts), and
+  [selection comments](selection-comments.ts), which quote native selections into the composer.
+- Navigation: [sidebar](sidebar/README.md), [agent finder](agent-finder/),
+  [deep links](deep-link.ts), [pane finder](pane-finder.ts) and [keys](keymap.ts).
+  The [shared script contracts](../src/shared/sidebar_script/README.md) validate
+  [custom](sidebar/script.ts) and [built-in](sidebar/default_sidebar.js) sections.
+- Panes: [lifecycle](panes.ts) and [helpers](panes/README.md), [desktop windows](dock/README.md),
+  [Artifacts](artifacts/README.md), [Files](files/README.md), [Explorer](explorer/README.md),
+  [Changes](diff.ts) and its [diff viewer](diff/README.md), [Side chats](side-pane.ts),
+  [hourly tips](tips/README.md), and [image previews](image-preview/README.md).
+- Shared pane content: [comments](comments/), [selection text](comments/selection-text/README.md)
+  and [document media](document-media/). [Document Markdown](document-markdown.ts) and its
+  [heading styles](artifacts/style.css) keep Files and Artifacts consistent without changing chat replies.
+- Settings and input choices: [Settings](settings/README.md), the shared
+  [effort picker](models.ts) for New agent and the conversation composer,
+  [model finders](models/), [prompt](prompt.ts) and its [banner](prompt/banner.ts),
+  and [skills](skills/).
+- Requests: [API](api.ts), [backends](backends/README.md),
+  [connections](connection.ts) and [transport helpers](connection/).
+  [Polling](polling/) coordinates tree and focused reads across features.
+- Shared assets and helpers: [brand](brand/), [theme](theme.css),
+  [icons](icons.ts), and [utilities](util.ts).
 
-Conversation rendering uses server projections and pages older history as
-needed. Live polls retain loaded history; a reset of the same resident view and
-session replaces its served range while retaining settled rows before it. Navigation preserves the reader's position without letting work from
-one conversation move another. Pending reads from a departed conversation never
-replace a new draft or the newly selected conversation. Loading the open conversation is the critical
-path; background work and caching must not delay it. Navigation cancels departed
-background work before registering the new conversation's pane probes, including
-warming its parked Side frame.
-Foreground operator sends enter through
-[conversation/operator-send.ts](conversation/operator-send.ts), which applies
-the open thread's scroll policy before enqueueing or delivering. Composer jobs
-and persisted comment attempts reuse its transport without scrolling on retries
-or restoration. Stops use a separate typed transport without message content.
-`tests/checks/operator_send_check.ts` rejects direct delivery elsewhere and
-restricts transport calls and foreground outbox enqueueing to their owners.
-A send to an idle agent, including image and Artifact comments, follows the
-reply's bottom until the start of the sent message reaches the viewport top,
-then holds there until the reader scrolls or
-jumps. Short replies add no empty space or scrolling. Once the reader scrolls
-away, repaints hold their visible row even when a new live reply temporarily
-shortens the thread; a layout clamp never resumes bottom following. An explicit
-jump to latest resumes following, including when a repaint lands during its
-smooth scroll. The running
-turn's live panel sits above the composer, outside the thread
-([conversation/thread.ts](conversation/thread.ts)). It retains the current turn's
-latest thinking title and expandable text while tools or the next model call
-run, including after reload. A newer thinking block replaces it, even when the
-provider supplies only encrypted or redacted thinking. The header says Thinking
-only while the thought is live, then Waiting with its last readable title.
-Expanded prose omits a repeated title and bold Markdown delimiters.
-Server-compacted history shows a plain marker instead of a summary disclosure;
-its earlier messages and jump-to-first-kept-message link remain available.
-Prompt-cache refresh usage adds to the turn’s cost and token totals without
-counting another assistant reply; it never replaces the turn’s existing usage.
-The context footer reuses committed usage already included in tree snapshots.
-Cold or older backends retain the selected-conversation usage read; the detailed
-breakdown still loads when opened.
+For [Changes](diff.ts), Default compares the working tree to the merge base and
+HEAD shows local edits (both report the 500-name cap and fold the untracked list
+above 20); [typed refs](../src/workdir_git_work.ts) show committed work and PRs
+add tracked local edits to GitHub's diff, without untracked names in either view.
 
-Visible main conversation streams report `viewing=true` so the server skips
-agent-finished pushes while the operator is reading that conversation. Hidden
-tabs and the phone agent list close their stream; embedded side conversations
-never report a viewer. Received pushes always show a notification, avoiding
-browsers' generic background-update notices.
+## Share-link guests
 
-Backend-bound requests use the same UI for home and remote conversations.
-Remote health is isolated from home health, and the remote's key policy remains
-the authority. Request cancellation remains active after response headers, so
-abandoned streams close and stalled discovery bodies cannot strand boot restore. [backends/events.ts](backends/events.ts) receives tree-change
-tag-change notices for home and connected remotes over one visible-tab SSE connection.
-Notices fence older reads and start fresh tree reads without waiting for the
-fallback poll. The server multiplexes remote notices to preserve browser
-connection slots. Remote subscriptions pause with the backend's existing sleep
-state and do not themselves count as activity or wake a sleeping backend. [shared-trees.ts](shared-trees.ts) filters the displayed tree
-but does not grant access.
+[access.ts](access.ts) reads who is using the page from the shell. Each module
+that owns an operator-only control removes it for a guest where it binds, so
+guests never see Settings, New agent, agent actions, model pickers or comment
+controls, and boot calls no route a guest is refused. Explorer and Changes stay
+read-only. A guest whose link stops working sees the link-ended page.
 
-Artifact and image comments persist for background sending and retry; crop
-storage preserves the original pixels. Comment send controls stay outside native
-text selections, including when they appear after a paragraph is selected.
-The send bar updates when a selection draft opens or closes, without waiting for
-a pane refresh. Cmd/Ctrl+Enter in a comment popover stages the draft without
-opening the comment list and returns focus to the viewer; the next shortcut
-submits the staged batch. Submitting comments closes the pane; reopening preserves the
-reading position on desktop and phones without reloading unchanged documents. See
-[artifacts/comment-outbox.ts](artifacts/comment-outbox.ts) and
-[artifacts/crop-store.ts](artifacts/crop-store.ts).
-[image-preview/README.md](image-preview/README.md) describes preview gestures.
-Thread images show a compact filename footer with the full label in its tooltip.
-Published image frames reserve space while loading so off-screen images stay lazy,
-then follow the image's proportions within their size caps;
-operator uploads and allowed Markdown images use the same footer style.
-Inline captions read the admitted filename with a cached metadata-only request;
-Markdown descriptions remain image alt text, never the filename source.
-Artifact raster previews live in the Artifacts pane, not inline in the thread.
-Files keeps failed deletions visible through background list refreshes; Retry
-retries the deletion rather than reloading the list.
+## Navigation and keys
 
-On phones, the agent list is the full-screen root, with New agent and Settings
-in its header. Opening an agent adds one conversation above the list; switching
-agents replaces that entry. Browser Back and the title-bar arrow return to the
-list, including after a direct link or reload. Back at the list is left to the
-browser. New agent and More stay in the conversation title bar; pane counts
-appear in the More menu, and Artifacts attention appears on More. The composer
-uses the full width. Direct Artifact links open above the conversation. Opening
-Files from an image closes the viewer's history step before opening the pane.
-Desktop, tablet and embedded navigation are unchanged. A vertical touch drag
-on the phone thread closes the keyboard without changing the draft or caret;
-composer gestures, mouse scrolling and automatic thread movement keep focus.
+[Phone navigation](phone-nav.ts) starts at the agent list (New agent, Settings).
+Opening adds a conversation history step; switching replaces it. Back/title
+arrow return to the list after deep links or reloads; root Back belongs to the
+browser. Headers keep New agent and More above the fade: panes, actions, then
+Delete agent after a line. The composer is full width.
+
+Artifact links open above chat. Linked Artifacts retain revisions and scroll
+position for browser Back; other selections reset that history. Files from an
+image closes its viewer step. Pane drafts reuse that step and retain text. The
+phone history rules apply only at widths of 700 px or less and outside embeds.
+On phones, Side chats is a bordered card in the lower four fifths of the
+visible area below the header, so the parent stays visible above it; tapping
+the parent closes the card. Desktop shows it as an ordinary window.
+Thread drags hide the keyboard, keeping draft and caret; composer, mouse and
+automatic movement keep focus.
+
+Desktop Settings is a gear; Delete agent ends the right rail. Shift+H toggles
+the agent list. Normal and Insert badges are screen-reader only; there is no
+Dialog badge. Losing focus to the body or restoring it after a sidebar
+reorder keeps `g`/`w` prefixes.
+
+## Working-folder Explorer
+
+[Explorer](explorer/README.md) adds rail and menu browsing locally or by proxy.
+Older remotes show update guidance. [explorer.css](explorer.css) shares tokens
+and buttons. Opening or refreshing follows the agent's latest folder unless
+staged comments retain the loaded file snapshot. Folders load one page; Show
+more loads another and collapsing drops children. About 1,000 rows are
+retained; replacement notices offer Refresh folder. There is no recursive
+download or probe of closed files.
+
+[Desktop windows](dock/README.md#opening-and-focus) describes shared tab opening,
+reuse and bounds. Descriptors are saved with the window layout. Tabs paint on
+agent switch and load separately. Missing files stay open with an error. On
+phones, Back and Close ask before discarding edits in Explorer.
+
+[Reply paths](file-path-links.ts) share a 256 KiB UTF-8 editor with full,
+escaped canonical paths. [Files](files/README.md#ownership-and-lifetime)
+describes shared source syntax. Changed destinations refuse saves. While
+editing, the header shows the save destination on one line, cut in the middle so
+its start and file name stay visible, with "Saves to" when a link opened it; tap
+it for the full path. Saves notify the agent with the path, not the contents
+(tools can still read them). HTML uses the [offline
+viewer](files/README.md#views).
+
+Selecting text stages the same quote-and-line comments as Files and Artifacts.
+Comments include the opened file's absolute path and go through the shared
+submission outbox. Loading more text preserves existing marks and line offsets.
+File tabs show the path and Download; their Files button is phone-only. On
+desktop, `h` focuses Explorer without discarding a file tab's notes. Phones ask
+before replacing an annotated preview. Escape preserves the annotated body in
+the bounded pane cache. Reopening resolves the current working folder but
+reuses that body and its notes. Conversation changes use the shared
+unsent-comment guard.
+
+Filename search debounces and aborts superseded reads through the agent's fff
+service, preserving names and order, including unavailable entries. Matches are
+highlighted; field arrows choose, Enter opens and Escape clears. Leaving aborts
+reads. Desktop Vim keys (j/k, gg/G, l/h, /, y, [ ]) move, open, search, copy paths
+and step through loaded files; phones keep native controls.
+
+## Notifications and installation
+
+Every received push shows a notification. Clicking focuses a root app page and
+selects the conversation, preferring a page already showing it; other same-origin
+documents and embedded views are not app windows. Without a focusable app page,
+the worker opens and focuses an absolute same-origin root URL with the conversation
+fragment. Authenticated boot restores it without an opener. Clients are discoverable
+before worker control; other profiles or discarded tabs may have none to reuse.
+
+[index.html](index.html) links the [server's web manifest](../src/web/notifications.ts).
+The browser controls installation for the current origin; the app has no
+install button or install-prompt hook. An iPhone Home Screen launch draws the
+page behind the translucent status bar. [Shared layout](app.css) reserves space
+for cutouts, including fixed surfaces outside the page flow. The
+[active palette](settings/themes.ts) supplies the browser chrome colour.
 
 ## Chat math
 
-[math.ts](math.ts) renders TeX with KaTeX using `\(…\)` or `$…$` for inline
-math and `\[…\]` or `$$…$$` for display math. Display math can appear inside a
-paragraph or span multiple lines. Display equations scroll horizontally when needed,
-with vertical padding to keep fraction glyphs visible. Code spans and fenced code remain literal.
-Single-dollar math stays on one line, cannot cross a backtick, requires non-whitespace
-next to both delimiters, and cannot have a digit immediately after its closing
-dollar. This keeps ordinary currency such as `$5 and $10` literal while allowing
-numeric equations such as `$2+2=4$`. Ambiguous text such as `$5$` is math; escape
-dollars as `\$` or use backslash delimiters to make the intent explicit. Unmatched
-delimiters remain literal while a reply streams. Parsing and rendering are bounded,
-and KaTeX does not trust commands that enable links or HTML.
-
-## HTTP and browser capabilities
-
-The app supports plain HTTP origins as well as HTTPS. Copy actions share
-[tool_details.ts](tool_details.ts)'s clipboard helper: when the Clipboard API is
-unavailable, a temporary textarea copies synchronously during the click, without
-losing the browser's user gesture. Failed copies remain visible to the operator.
-[settings/auth.ts](settings/auth.ts) uses the same helper for device sign-in codes.
-[files.ts](files.ts) falls back from unavailable Web Share to ordinary downloads.
-Push notifications require a secure context;
-[settings/notifications.ts](settings/notifications.ts) disables the setting on HTTP
-and explains that HTTPS is required. Loopback origins that browsers consider
-trustworthy retain secure-context capabilities. [index.html](index.html) links
-the authenticated web manifest served by [../src/web/notifications.ts](../src/web/notifications.ts);
-there is no app-owned install button or install-prompt hook. The browser controls
-whether installation is available on the current origin.
-
-Browser UUID callers fall back when `crypto.randomUUID` is unavailable:
-[conversation-ui-state/store.ts](conversation-ui-state/store.ts) uses random bytes
-or a local UI-only identifier, [show-timing.ts](show-timing.ts) uses a timestamp
-and sequence, and [stop-control/id.ts](stop-control/id.ts) uses random bytes before a
-non-secret local fallback. `crypto.getRandomValues` works on HTTP; browser code
-does not require `crypto.subtle`, `navigator.storage` or media-device access. Local/session storage
-and IndexedDB also work on HTTP, independently of HTTPS storage for the same host.
-Unavailable or full storage is still a persistence failure, not permission to
-silently discard pending comments.
-
-When Web Locks are unavailable, [artifacts/comment-lock.ts](artifacts/comment-lock.ts)
-serializes comment upload, send and discard across tabs with an IndexedDB
-readwrite transaction kept alive by pending requests. Its separate database does
-not block crop storage. This is transaction ownership, not an expiring lease;
-[artifacts/comment-outbox.ts](artifacts/comment-outbox.ts) rechecks ownership after
-awaits, and server idempotency handles crash recovery.
-
-## Settings
-
-Settings keeps its category sidebar on desktop and a category list on phones.
-Rows show current values or switches in rounded groups. Editors, provider
-sign-in actions, usage and model pickers stay inline on desktop. On phones,
-rows open the same controls in labelled modal sheets; Escape and Done return
-to the row. Resizing preserves edits without leaving a sheet open on desktop.
-Nested model pickers preserve unsaved effort-level edits until the ladder is
-saved. Safe preferences such as themes save on change; credentials, passwords
-and model policy retain their explicit confirmation actions. The prompt-cache
-warming switch saves directly from the Models overview.
+The [math tokenizer](../src/shared/markdown/markdown_math.ts) accepts `\(…\)` or
+`$…$` inline and `\[…\]` or `$$…$$` for display math. Single-dollar math stays
+on one line, cannot cross a backtick, needs non-whitespace beside both
+delimiters and no digit after the closing dollar, so currency such as
+`$5 and $10` stays literal while `$2+2=4$` renders. Escape a dollar as `\$` to
+keep ambiguous text such as `$5$` literal. Unmatched delimiters stay literal
+while a reply streams.
 
 ## Styles and assets
 
-[theme.css](theme.css) defines design tokens and [icons.ts](icons.ts) provides
-inline icons. Installed Android apps use fullscreen display; mobile chrome and
-Settings keep controls clear of display cutouts using safe-area insets.
-[brand/](brand/) contains the default brand assets;
-[../src/branding.ts](../src/branding.ts) owns instance branding.
+[index.html](index.html) provides markup and a placeholder for the selected
+palette, not authored style rules. Put page defaults and shared controls in
+[app.css](app.css). Put always-loaded feature rules in `style.css` beside the
+feature and add it to the [app.css source list](../src/launcher/frontend_assets.ts).
+The build appends `app.css` last so shared rules win ties. Optional views can
+load CSS on demand: the drawing editor links its own rules with Excalidraw's
+stylesheet on first use. Run `bun run build:assets` to see CSS edits in live mode.
+
+[theme.css](theme.css) defines tokens; [icons.ts](icons.ts) supplies inline icons.
+Sidebar overlays fade into their row surface, preserving selection outlines.
+Put hover paint behind `(hover: hover)` so tapping never leaves it behind.
+Keep focus and press states independent of hover. The shared field size in
+[app.css](app.css) prevents focus zoom on coarse pointers.
+[Touch press feedback](touch-press.ts) observes pointer events without changing
+what a tap or drag does.
+Controls use safe insets. [brand](brand/) holds ouroboros SVGs and PNGs traced
+from [logo.png](brand/logo.png). [branding.ts](../src/branding.ts) replaces
+marks, favicons and manifest icons with the custom icon.
 
 ## Rules for changes
 
+- A subfolder README owns its folder's behaviour. This README owns how the
+  parts fit together, root features without a folder and web-wide rules.
+- Browser code must work on plain HTTP. Don't require `crypto.subtle`,
+  `navigator.storage` or media devices. `crypto.randomUUID`, Web Locks, the
+  Clipboard API, Web Share and push may be missing; trustworthy loopback
+  origins retain secure-context features. Use the existing fallbacks for
+  [UUIDs](conversation-ui-state/store.ts), [timing IDs](show-timing.ts),
+  [Stop IDs](stop-control/id.ts), [send locks](artifacts/send-lock/README.md),
+  [copying](tool_details.ts), [sharing](files/README.md#views) and
+  [notifications](settings/notifications.ts). HTTP and HTTPS have separate
+  local/session storage and IndexedDB; a missing or full store is a persistence
+  failure, never permission to drop pending comments.
+  - `crypto.getRandomValues` works on HTTP. Draft UI and Stop IDs fall back to
+    random bytes, then non-secret local IDs; timing IDs use a timestamp and sequence.
+  - When the Clipboard API is unavailable, the shared helper copies from a
+    temporary textarea synchronously during the click. Keep failures visible;
+    [device sign-in codes](settings/auth.ts) use the same helper.
 - Never commit `web/dist`; it is build output.
 - Pure helpers get unit tests in `tests/web/`; user-visible behaviour gets a
   browser test in `tests/mobile_browser/` ([tests/README.md](../tests/README.md)).

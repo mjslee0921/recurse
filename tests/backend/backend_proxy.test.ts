@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { ensureAgentToken } from "../../src/auth/agent_token";
 import { createHash } from "node:crypto";
 import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -328,16 +329,23 @@ test("connected backend proxy streams and enforces the operator boundary", async
     expect(await (await fetch(`${home}/api/${contextWindow}`)).json()).toEqual(
       homeWindow,
     );
-    expect(
-      (await send("pi/openrouter-auth/api-key", { key: "sk-or-remote" }))
-        .status,
-    ).toBe(200);
-    expect(await (await proxy("pi/openrouter-auth")).json()).toMatchObject({
-      configured: true,
-    });
-    expect(
-      await (await fetch(`${home}/api/pi/openrouter-auth`)).json(),
-    ).toMatchObject({ configured: false });
+    for (const provider of ["openrouter", "gemini"]) {
+      const route = `pi/${provider}-auth`;
+      const key = `remote-${provider}-test-key`;
+      const added = await send(`${route}/api-key`, { key });
+      expect(added.status).toBe(200);
+      expect(await added.text()).not.toContain(key);
+      expect(await (await proxy(route)).json()).toMatchObject({
+        configured: true,
+      });
+      expect(await (await fetch(`${home}/api/${route}`)).json()).toMatchObject({
+        configured: false,
+      });
+      expect((await send(`${route}/logout`, {})).status).toBe(200);
+      expect(await (await proxy(route)).json()).toMatchObject({
+        configured: false,
+      });
+    }
     const mcp = { mcpServers: { docs: { url: "https://mcp.invalid/" } } };
     expect(
       (await send("settings/mcp-servers", { text: JSON.stringify(mcp) }, "PUT"))
@@ -392,7 +400,10 @@ test("connected backend proxy streams and enforces the operator boundary", async
         await fetch(home + "/api/backends", {
           method: "POST",
           headers: {
-            "x-loopback-token": token,
+            "x-loopback-token": await ensureAgentToken(
+              worlds[0]!.env.CHAT_DATA_DIR!,
+              homeCid,
+            ),
             "x-recurse-agent": homeCid,
             "x-recurse-bundled-tool": "subagent",
             "content-type": "application/json",

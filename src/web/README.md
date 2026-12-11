@@ -1,120 +1,228 @@
 # HTTP boundary
 
-`app.ts` composes Config, instance services, routes and authentication without
-listening or starting work. Before listening, startup prepares storage/logging,
-cleans owned processes, checks the target and loads the runtime. Until the
-projection is ready, mutations/tree/views return 503 with retry guidance.
-After listening, startup resolves commit identity for the agents' Git clone in
-the background, including legacy `recurse-agent` migration. Neither startup nor
-conversation loading waits for identity lookup; failures reach `recurse.log`.
-With no configured identity or GitHub account, identity stays unset and a warning
-in `recurse.log` asks the operator to set `user.name` and `user.email` or configure
-a GitHub token; Git refuses commits until an identity is supplied.
-HTTP drain and runtime shutdown run together; maintenance is best-effort.
-Responses advertise the API major/revision in `X-Recurse-API` and request-to-header
-server duration in `Server-Timing` (`recurse`). Existing route timing is retained.
-Long routes lift idle timeout. HEAD drains the GET body but sends only headers.
-`conversation_events.ts` streams focused Durable view deltas after committed changes;
-reads are serialized and coalesced under backpressure, and disconnect releases the
-conversation subscription. Visible streams send small heartbeats (less often
-when idle), so a stalled connection reconnects and catches up. An unavailable
-file lookup retries with bounded backoff while the stream is open. Hidden tabs
-close their stream and reconnect when shown. A stream with `viewing=true`
-registers a visible main conversation until disconnect, cancellation or read
-failure; any such viewer suppresses agent-finished pushes to all devices for
-that conversation. Other streams do not suppress pushes. Legacy views keep their one-shot
-event response.
-Unavailable conversation models return an actionable 422 after authentication.
-Direct server startup probes loopback and the configured address for an existing
-listener before initializing state. This prevents wildcard and 127.0.0.1
-listeners from shadowing each other, but cannot detect every overlapping
-address and is not an atomic bind. The supervisor stops the old server before
-starting its replacement.
+This folder is the server's only HTTP surface. Every route here parses a
+request, authenticates it and calls an owner service; durable work runs in
+those services, never in a request. Run `bun tools/code_map.ts src/web` for
+the layout. Each route module's header states its own contract, and the
+[backend tests](../../tests/backend/) prove it on real listeners.
 
-## Authentication and provenance
+## Why it is arranged this way
 
-`request_auth.ts` authenticates before body decoding. Service requests are
-bounded and audited, never operator-authorized. Loopback checks use the
-proxy-resolved peer and constant-time token comparison. Joined duplicate
-headers fail closed and every copy of the session cookie must verify. A loopback
-token without a bundled-tool marker reaches API v1, `GET /api/status` and
-`GET /api/version`, but not internal web routes. The bundled tools mark their
-own internal requests; this marker is compatibility guidance, not isolation
-from same-user code. A valid operator cookie still admits web requests. In open
-mode, requests without a loopback token retain operator access.
-Forwarded agent provenance requires a backend key and narrows its routes;
-a qualified requester remains available for remote lifecycle authorization.
-Settings (including MCP), provider authentication and login/password routes
-refuse all agent markers, including empty and joined duplicate values.
-Agent settings tools use Config/theme files directly instead of these routes.
-The sidebar's `/api/sidebar/*` tag route (`tags.ts`) refuses all agent markers
-the same way; agents change their own tags through the bundled-tool
-`/api/conversations/{cid}/tags` route.
-`sidebar_script.ts` privately revalidates the complete script/default/history
-response: unchanged polls return 304, while edits remain visible on the next poll.
-Authentication and agent-marker refusal still precede revalidation.
-Agent-finished notification devices are saved through
-`/api/settings/notifications/*` (`notifications.ts`), so the same refusal
-applies; sending lives in [../push_notifications.ts](../push_notifications.ts).
+- **Composition without side effects.** [app.ts](app.ts) wires Config,
+  instance services, routes and authentication but neither listens nor starts
+  work, so tests and the server build the same app. [../server.ts](../server.ts)
+  owns the listener, the middleware chain and startup/shutdown order. Until the
+  runtime projection is ready, mutations, tree and view routes return 503 with
+  retry guidance instead of waiting.
+- **Authenticate before decoding.** [request_auth.ts](request_auth.ts) decides
+  who is calling before any body is read, so refused callers cost almost
+  nothing. Callers fall into four groups: operator sessions, loopback bundled
+  tools, backend keys from connected instances, and service principals.
+  [route_audience.ts](route_audience.ts) decides which group each route admits.
+  Settings, provider sign-in, login, notifications, the sidebar tag and
+  script routes, and the Explorer refuse every agent marker. Agents change
+  their own state through bundled-tool routes or Settings tools instead.
+  The bundled-tool marker is routing guidance, not isolation from same-user
+  code.
+  A local agent's tools present that agent's own token
+  ([agent_token.ts](../auth/agent_token/agent_token.ts)), so the server knows which agent
+  is calling without trusting the `x-recurse-agent` header, which may only
+  repeat it. The operator's `server.json` token stays for the operator's own
+  CLI and never speaks for an agent.
+- **One path per behaviour.** Sending a message has a single admission path
+  ([deliver_message.ts](deliver_message.ts)) shared by the composer, remote
+  sends and [API v1](api_v1/), so dedup, interruption and sender provenance
+  cannot diverge. Relayed text is always agent input. Connected instances reuse
+  the operator routes through [backend_proxy.ts](backend_proxy.ts) rather than
+  a parallel API; see [../backends/README.md](../backends/README.md).
+- **Opening a conversation is the critical path.** Focused reads never wait for
+  Git, PR links, identity lookup or search backfill. Live updates stream over
+  SSE ([conversation_events.ts](conversation_events.ts),
+  [tree_events.ts](tree_events.ts)) with bounded buffering, admission caps and
+  expiry, so slow or abandoned clients cannot hold server resources.
+  [tree_delta.ts](tree_delta.ts) and [caching.ts](caching.ts) let polling
+  clients revalidate with weak ETags instead of re-downloading.
+- **Bounded work per request.** File access for the Explorer runs in one
+  Worker ([explorer_io.ts](explorer_io.ts)) with paged listings, chunked
+  previews and capped handles; message search reads bounded archive-index
+  pages ([message_search.ts](message_search.ts)); relay queues are capped per
+  label ([relay.ts](relay.ts)). No route scans history or walks a directory
+  tree.
+- **Failures are actionable.** Unavailable conversation models return 422 after
+  authentication and never fall back to another provider; shutdown refusals
+  return 503 with Retry-After. HTTP recognises both through shared contracts
+  ([model validation](../agents/durable/model_selection/),
+  [shutdown refusal](../agents/durable/stopping_error/)) without importing the
+  Durable host.
 
-`deliver_message.ts` shares content delivery between conversation and API v1
-routes, including sender provenance and interruption. API v1 uses the authenticated
-backend-agent marker as a relayed sender and ignores local sender headers on
-backend-key requests. `conversations.ts` always
-treats relayed text as agent input. A trusted home
-may forward another link's label, but its key name is separately recorded as
-`forwarded_by` in the audit log; absent a label, the key name is the sender.
-Durable tool reads use stored tasks; legacy Pi tool detail remains 404.
+## Contracts spanning several routes
 
-`relay.ts` runs one cancellable poll per connected link. Transcript reads are
-loopback-only, bounded and direct-connection-only. Pending work is capped per
-label and settled outcomes expire after five minutes. A bounded status check
-precedes delivery only when readiness or compatibility is unknown; a failed
-direct delivery rechecks readiness once and retries with the same id; known-offline sends fail rather than queue (only a sleeping
-instance queues sends to its homes, `relay_queue.ts`), and uncertain
-POST outcomes remain uncertain. Proxy transport and key scope are described
-in [../backends/README.md](../backends/README.md).
+- **Prompt reads** include safety reviewer data only for authenticated
+  operators without an agent marker (including unmarked backend keys). A raw
+  agent marker removes only that part; the backend proxy keeps the
+  restriction without asserting caller identity.
+- **Model choices.** Raw file-provider model selections on create, spawn and
+  model change need operator authentication and refuse agent markers; agents
+  reach those models only through a saved effort level. Spawn receipts keep
+  server-owned model authorization that request bodies cannot grant.
+- **Tree deltas.** A client opts in with `X-Recurse-Tree-Base: snapshot`, then
+  sends the exact weak ETag it holds. It gets changed rows, deletions, order if
+  changed, or an unchanged marker; a missing base or a larger patch returns the
+  full array.
+- **Tree streams.** Past the cap, clients get 429 with Retry-After and keep
+  polling. Follower retries add jitter, and only the first end or failure per
+  follower is logged, without credentials or response content.
+- **Relay.** A status check precedes delivery only when readiness is unknown; a
+  failed direct delivery rechecks once and retries with the same id. Sends to a
+  known-offline link fail rather than queue, uncertain POST outcomes stay
+  uncertain, and settled outcomes expire after five minutes.
+- **Public resources.** The manifest and brand icons (including a custom icon
+  and name) are public GET/HEAD; every other static file needs authentication.
+  The manifest uses standalone display, not fullscreen. Default icon URLs carry
+  a content hash; custom icons are `no-store`.
+- HEAD drains the GET body but sends only headers.
 
-Login, password rotation and logout cookies retain `HttpOnly`, `SameSite=lax`
-and their existing paths and lifetimes on both HTTP and HTTPS.
-[login.ts](login.ts) omits `Secure` only when the existing trusted-proxy scheme
-is HTTP, the CSRF-validated browser Origin explicitly uses HTTP, and no forwarding
-metadata or scheme hint is present. HTTPS origins, missing origins and the private
-Tailscale Serve listener keep `Secure`, including HTTPS proxies not configured in
-[../server.ts](../server.ts)'s trusted-proxy list. Any `Forwarded`, `X-Forwarded-*`,
-`Front-End-Https` or `X-Url-Scheme` header keeps `Secure`, without parsing its value.
-These hints do not change proxy trust or CSRF decisions. The
-[authentication corpus](../../tests/backend/http_auth.test.ts) checks HTTP,
-trusted/untrusted HTTPS proxies, missing origins and Serve through real listeners,
-including cookie rotation and removal.
-CSRF matching, password validation, throttling and authorization are unchanged.
-Plain HTTP does not encrypt passwords or sessions; use HTTPS on untrusted networks.
+## Startup and shutdown
 
-## Message search
+Before listening, startup prepares storage and logging, cleans owned processes
+and loads the runtime. Direct startup also probes loopback and the configured
+address for an existing listener, so wildcard and 127.0.0.1 servers do not
+shadow each other; this is a best-effort probe, not an atomic bind, and the
+supervisor stops the old server before starting its replacement.
 
-[message_search.ts](message_search.ts) registers bundled-tool search and bounded
-plain-text transcript reads. The read route resolves live/archive selectors,
-never arbitrary file paths; responses cap line ranges and bytes.
-Live scopes use the owned conversation projection; retained scopes use bounded
-archive-index pages, never directory scans or Harness opens. `--all` searches
-live agents; `--deleted` adds retained reaped agents. Explicit archive ids also
-read retained clear history. Side-conversation-only search is not available.
-The existing authenticated backend proxy supports direct remote targets.
-After listening, [the backfill](../search/backfill.ts) builds derived files in
-bounded pages, yields to focused opens, and records progress once for restart.
+After listening, commit identity for the agents' Git clone resolves in the
+background (including the legacy `recurse-agent` migration). With no configured identity or GitHub account it stays unset, and
+`recurse.log` asks the operator to set `user.name`/`user.email` or a GitHub
+token; Git refuses commits until then. HTTP drain and runtime shutdown run
+together; maintenance is best-effort.
 
-## Tailscale Serve login
+Responses carry the API version in `X-Recurse-API` and server time in
+`Server-Timing`. `GET /api/version` also advertises the sleep check-in URL so
+connected homes can store it before their first relay poll.
 
-`RECURSE_TAILSCALE_LOGIN` admits one configured login through the separate
-`$CHAT_DATA_DIR/tailscale/serve.sock` listener. Start Serve with:
+## Cookies on plain HTTP
+
+Session cookies keep `HttpOnly` and `SameSite=lax` everywhere. [login.ts](login.ts)
+drops `Secure` only for a direct browser on plain HTTP; any forwarding hint or a
+missing origin keeps it. Plain HTTP does not encrypt passwords or sessions, so
+use HTTPS on untrusted networks. The
+[authentication corpus](../../tests/backend/http_auth.test.ts) covers each case.
+
+## Reverse proxies
+
+Forwarding headers (client address, scheme and host) count only on connections
+from a trusted proxy: 127.0.0.1 by default, or the address ranges listed in
+RECURSE_TRUSTED_PROXIES, such as `127.0.0.1/32,10.0.0.0/8,fd00::/8`. An IPv4
+address seen in IPv6-mapped form counts as that IPv4 address. Startup refuses
+an invalid entry or a /0 entry, which trusts every address. Any other peer's
+forwarding headers are ignored and the connecting address is the client, which
+local tokens depend on. Cross-site checks compare the browser origin with a
+trusted proxy's forwarded host when it sends one, so a proxy that rewrites the
+host must forward it. [trusted_proxies.ts](../trusted_proxies.ts) parses and
+matches the list.
+
+## Sign-in through a proxy
+
+A sign-in proxy such as oauth2-proxy can tell Recurse who the user is in a
+header. Set RECURSE_PROXY_USER_HEADER to that header,
+RECURSE_OPERATOR_LOGINS to the comma list of identities that are the
+operator (emails compare case-insensitively), and RECURSE_TRUSTED_PROXIES to
+the proxy's address. Optionally set RECURSE_PROXY_SECRET_FILE: the header
+then counts only when the proxy also sends `Recurse-Proxy-Secret` with that
+file's contents. Startup refuses an empty operator list, a header without
+RECURSE_TRUSTED_PROXIES, and credential or forwarding header names.
 
 ```sh
-tailscale serve --bg unix:$CHAT_DATA_DIR/tailscale/serve.sock
+RECURSE_TRUSTED_PROXIES=127.0.0.1/32
+RECURSE_PROXY_USER_HEADER=X-Auth-Request-Email
+RECURSE_OPERATOR_LOGINS=alice@example.com
 ```
 
-The owner-only socket directory admits only the server UID and root
-(`tailscaled`). Same-UID tools already have operator credentials and may claim
-this login too. Keep the full pathname within the platform's Unix socket limit
-(107 bytes on Linux). Only this listener trusts `Tailscale-User-Login`; TCP
-authentication/open mode is unchanged. Do not use Tailscale Funnel: the socket
-requires Serve's tailnet identity.
+```nginx
+location / {
+  auth_request /oauth2/auth;
+  auth_request_set $email $upstream_http_x_auth_request_email;
+  proxy_set_header X-Auth-Request-Email $email;  # overwrites any client copy
+  proxy_set_header Host $host;
+  proxy_pass http://127.0.0.1:8000;
+}
+```
+
+The proxy must overwrite or strip client copies of the header. The header from
+any other address, with a wrong secret or repeated, gets 401. An identity not
+on the list gets 403 unless the request also has a password sign-in, which
+stays available as a fallback. With a proxy set, having no password does not
+admit everyone. Recurse sets no cookie for proxy identities, so signing out
+of the proxy ends access.
+
+Trusting `127.0.0.1` lets any process on the machine, agents included, claim
+any identity. On shared hosts and Kubernetes use the verified-token mode
+below, or at least the shared secret.
+
+### Verified-token mode (recommended on shared hosts and Kubernetes)
+
+Proxies that sign a JWT for each request can be checked instead of trusted.
+Set RECURSE_PROXY_JWT_HEADER to the header carrying the token,
+RECURSE_PROXY_JWKS_URL to the identity provider's public keys (https; plain
+http only for loopback hosts), RECURSE_PROXY_JWT_ISSUER and
+RECURSE_PROXY_JWT_AUDIENCE, plus RECURSE_OPERATOR_LOGINS. Optional:
+RECURSE_PROXY_JWT_CLAIM (the claim naming the user, email by default) and
+RECURSE_PROXY_JWT_ALGORITHMS (RS256 and ES256 by default). The signature is the
+trust, so RECURSE_TRUSTED_PROXIES is not needed and no local process can
+forge an identity. Only one of the two header modes may be set.
+
+- **Cloudflare Access:** header `Cf-Access-Jwt-Assertion`, keys
+  `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`, issuer
+  `https://<team>.cloudflareaccess.com`, audience the application's AUD tag.
+- **Google IAP:** header `X-Goog-IAP-JWT-Assertion`, keys
+  `https://www.gstatic.com/iap/verify/public_key-jwk`, issuer
+  `https://cloud.google.com/iap`, audience
+  `/projects/N/global/backendServices/ID`, algorithms `ES256`.
+- **Envoy Gateway / Okta:** header `X-ID-Token`, keys
+  `https://<okta>/oauth2/<as>/v1/keys`, issuer `https://<okta>/oauth2/<as>`,
+  audience a client id used only by this Recurse instance.
+
+Tokens must be unexpired (60 s clock skew allowed) and carry the configured
+issuer and audience. Keys come only from the configured URL, never from the
+token. The keys load in the background at startup and refresh as the
+provider's cache lifetime says (5 minutes to 24 hours). A token signed by an
+unknown key triggers at most one refetch every 30 seconds. Until keys load,
+or when they could not be refreshed for 24 hours, tokens get 503 while
+password sign-in keeps working.
+[proxy_identity.ts](proxy_identity.ts) checks the identity,
+[proxy_jwt.ts](../auth/proxy_jwt.ts) verifies tokens and
+[proxy_sign_in.ts](../proxy_sign_in.ts) parses the settings.
+
+## Share-link guests
+
+A [share link](../auth/share_links.ts) gives a visitor a `recurse_guest`
+cookie, a fifth kind of caller next to the four above. A guest is never the
+operator and counts as agent-marked, so every operator-only route refuses it.
+[request_auth.ts](request_auth.ts) reads the guest cookie last, only where the
+request would otherwise be refused: machine credentials and the operator (a
+valid session, a proxy operator, or open mode) always win, and
+`Authorization`, `x-loopback-token` or `x-recurse-agent` next to a guest
+cookie is refused. [guest_routes.ts](guest_routes.ts) lists what a guest may
+call: reads of the link's subtree. Every other route, including routes added
+later, answers 403 `guest_refused` before its handler runs, and an agent
+outside the subtree, named in the path or the agent query, answers the same
+404 as a missing one. Handlers never decide a guest's reach themselves; the
+few that refuse agent-marked callers (Explorer, local images) let guests
+through only because the table already checked the agent. The tree is
+filtered to the subtree, with its root shown as top level, and never answered
+as a delta, because the delta history is shared by every reader. Guest
+streams recheck the link before each frame, end within a minute or at the
+link's expiry, have their own cap, follow no remotes and never mark an agent
+viewed. An invalid, revoked or expired guest
+cookie gets 401 `guest_link_invalid` and is cleared; the shell then shows
+"This link has expired or was revoked." instead of the password form. A
+signed-in proxy identity that is not the operator becomes the
+guest's name; otherwise the name is "anonymous" plus an animal.
+
+`GET /shared/<id>` ([share_links.ts](share_links.ts)) returns the same page for
+every id. Its script removes the secret from the address bar and POSTs it as
+JSON to `/shared/<id>/session`, which refuses cross-site and header-less
+requests, is throttled per
+client like password sign-in, and answers an unknown id and a wrong secret
+alike. The operator gets no guest cookie there, only the address to open. In
+open mode everyone is the operator, so a link is only a deep link.

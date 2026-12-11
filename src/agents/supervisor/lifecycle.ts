@@ -4,7 +4,7 @@
 // Dispose the store after bounded HTTP drain; retry state stays durable.
 import { mkdir } from "node:fs/promises";
 import { backgroundWork } from "../../observability/request_timing";
-import { slowSpan } from "../../observability/slow_span";
+import { slowSpan } from "../../observability/slow-span";
 import { join } from "node:path";
 import {
   ERROR,
@@ -16,15 +16,15 @@ import {
 } from "../../observability/runtime_logging";
 import { STOP_GRACE_MS } from "../../process_lifecycle";
 import { HTTP_DRAIN_SECONDS } from "../../shutdown_budget";
-import { retireAll } from "../../utils/trash_sweep";
+import { retireAll } from "../../utils/trash-sweep";
 import { Cancelled, checkAbort, type TaskSet } from "../../utils/tasks";
-import type { ConversationRecord } from "../conversation_store";
-import { fenced, type HolderSnapshot } from "../mutation_guard";
+import type { ConversationRecord } from "../storage";
+import { fenced, type HolderSnapshot } from "../lifecycle";
 
 type Json = Record<string, unknown>;
 
 /** Pre-log file-world queue directories, retired once at watcher startup. */
-export const LEGACY_FILE_WORLD_DIRS = [
+const LEGACY_FILE_WORLD_DIRS = [
   "inbox",
   "model_requests",
   "mute_requests",
@@ -35,15 +35,15 @@ export const LEGACY_FILE_WORLD_DIRS = [
   "spawn_requests",
 ];
 /** The pre-migration on-disk process registry, retired once at startup. */
-export const PROCESS_REGISTRY_RESIDUE_DIR = "process_registry";
+const PROCESS_REGISTRY_RESIDUE_DIR = "process_registry";
 /** The BTW side-question store that side conversations replaced. */
-export const BTW_RESIDUE_DIR = "btw";
+const BTW_RESIDUE_DIR = "btw";
 /** A tight local tick picks up queued sends near-instantly. */
-export const WATCH_INTERVAL = 0.2;
+const WATCH_INTERVAL = 0.2;
 /** Upper bound on the shutdown join. */
-export const SHUTDOWN_JOIN_SECONDS = 3.0;
+const SHUTDOWN_JOIN_SECONDS = 3.0;
 /** process_lifecycle.STOP_GRACE, in milliseconds. */
-export const SHUTDOWN_STOP_GRACE_MS = STOP_GRACE_MS;
+const SHUTDOWN_STOP_GRACE_MS = STOP_GRACE_MS;
 
 export interface LifecycleNode {
   readonly turnTask: Promise<void> | null;
@@ -63,7 +63,7 @@ export interface LifecycleDeps {
     noteProjectionStale(): void;
     noteProjectionReady(): void;
     refreshProjection(): Promise<unknown>;
-    migrateTakenOverNames(): Promise<number>;
+    migrateModelChoices(): Promise<number>;
   };
   /** conversation_store.assertNoUnimportedLegacyState over the data dir. */
   assertLegacyImported(): Promise<void>;
@@ -72,10 +72,10 @@ export interface LifecycleDeps {
     existing(cid: string): LifecycleNode | null;
     node(cid: string): LifecycleNode;
   };
-  /** Durable conversations (src/agents/durable/host.ts). */
+  /** Durable conversations (src/agents/durable/host). */
   durable?: {
     runningCount(): number;
-    /** Open every live Durable conversation so interrupted work resumes. */
+    /** Resume unfinished Durable work without opening idle conversations. */
     openLive(): Promise<void>;
     close(): Promise<void>;
   };
@@ -96,10 +96,10 @@ export interface LifecycleDeps {
     recoverAtStartup(signal?: AbortSignal): Promise<void>;
     watchOnce(signal?: AbortSignal): Promise<void>;
   };
-  /** auth.anthropic.import_claude_code_login / codex.import_codex_cli_login. */
   logins: {
     importClaudeCodeLogin(): Promise<unknown>;
-    importCodexCliLogin(): Promise<unknown>;
+    /** One-time removal of the Codex CLI copy older releases imported. */
+    removeCodexCliImport(): Promise<string | null>;
   };
   agentTemp: {
     migrateUploads(): Promise<void>;
@@ -138,7 +138,7 @@ export interface LifecycleDeps {
   shutdownDrainSeconds?: number;
 }
 
-export interface Readiness {
+interface Readiness {
   ready: boolean;
   active_agents: number | null;
 }
@@ -373,24 +373,32 @@ export class SupervisorLifecycle {
       }
     };
     this.openLoadWindow();
-    for (const [importLogin, event] of [
-      [
-        () => deps.logins.importClaudeCodeLogin(),
-        "claude_code_login_import_failed",
-      ],
-      [
-        () => deps.logins.importCodexCliLogin(),
-        "codex_cli_login_import_failed",
-      ],
-    ] as const) {
-      try {
-        await step(event.replace("_failed", ""), importLogin);
-      } catch (error) {
-        rethrowCancelled(error);
-        logException(log, event, error, { level: WARNING });
-      }
-      checkAbort(signal);
+    try {
+      await step("claude_code_login_import", () =>
+        deps.logins.importClaudeCodeLogin(),
+      );
+    } catch (error) {
+      rethrowCancelled(error);
+      logException(log, "claude_code_login_import_failed", error, {
+        level: WARNING,
+      });
     }
+    checkAbort(signal);
+    try {
+      const outcome = await step("codex_cli_import_removal", () =>
+        deps.logins.removeCodexCliImport(),
+      );
+      if (outcome !== null)
+        logEvent(log, INFO, "codex_cli_import_removal", {
+          fields: { removed: outcome === "removed" ? 1 : 0, outcome },
+        });
+    } catch (error) {
+      rethrowCancelled(error);
+      logException(log, "codex_cli_import_removal_failed", error, {
+        level: WARNING,
+      });
+    }
+    checkAbort(signal);
     await this.retireFileWorldResidue();
     checkAbort(signal);
     await this.retireProcessRegistryResidue();
@@ -420,16 +428,9 @@ export class SupervisorLifecycle {
       logEvent(log, ERROR, "projection_unestablished_no_mutations");
       return;
     }
-    try {
-      await step("migrate_taken_over_names", () =>
-        conversations.migrateTakenOverNames(),
-      );
-    } catch (error) {
-      rethrowCancelled(error);
-      logException(log, "migrate_taken_over_names_failed", error, {
-        level: WARNING,
-      });
-    }
+    await step("migrate_model_choices", () =>
+      conversations.migrateModelChoices(),
+    );
     checkAbort(signal);
     await step("migrate_agent_files", () =>
       fenced(() => deps.agentTemp.migrateUploads()),
@@ -491,9 +492,9 @@ export class SupervisorLifecycle {
         logException(deps.log, event, error, { level: WARNING });
       }
     };
-    const tasks: Promise<unknown>[] = [];
-    if (this.watcherTask !== null) tasks.push(this.watcherTask);
-    tasks.push(...this.jobs.values());
+    const jobs: Promise<unknown>[] = [...this.jobs.values()];
+    if (this.watcherTask !== null) jobs.push(this.watcherTask);
+    const tasks: Promise<unknown>[] = [...jobs];
     const quietly = async (fn: () => unknown) => {
       try {
         await fn();
@@ -522,9 +523,17 @@ export class SupervisorLifecycle {
     for (const set of deps.joinTaskSets)
       guarded(() => void tasks.push(set.drain()));
     // Invariant: Durable Harnesses close inside the same bound: a run that
-    // ignores its abort cannot hold up the closers below.
+    // ignores its abort cannot hold up the closers below. Maintenance jobs
+    // (the trash drain expires the Durable archive) read Durable storage, so
+    // Durable closes once they end or the bound passes, never under them.
     const durable = deps.durable;
-    if (durable) guarded(() => void tasks.push(durable.close()));
+    if (durable)
+      guarded(
+        () =>
+          void tasks.push(
+            this.boundedJoin(jobs, false).then(() => durable.close()),
+          ),
+      );
     await quietly(() => this.boundedJoin(tasks));
     await storeStep("shutdown_store_flush_failed", () =>
       deps.agentStore.flushAll(),
@@ -540,7 +549,10 @@ export class SupervisorLifecycle {
     );
   }
 
-  private async boundedJoin(tasks: Promise<unknown>[]): Promise<void> {
+  private async boundedJoin(
+    tasks: Promise<unknown>[],
+    report = true,
+  ): Promise<void> {
     let unfinished = tasks.length;
     const settled = Promise.allSettled(
       tasks.map((task) =>
@@ -559,7 +571,7 @@ export class SupervisorLifecycle {
     });
     const outcome = await Promise.race([settled, bound]);
     clearTimeout(timer);
-    if (outcome === "timeout")
+    if (outcome === "timeout" && report)
       logEvent(this.deps.log, WARNING, "shutdown_join_timeout", {
         fields: {
           unfinished,

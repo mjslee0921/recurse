@@ -1,18 +1,23 @@
 import { test_backend_client } from "./test_backend_client";
 import { expect } from "bun:test";
+import { expect as browserExpect } from "playwright/test";
 import { EventEmitter, once } from "node:events";
 import {
   ROOT,
   captureErrors,
-  conversationRead,
-  gotoRoot,
-  mockConversation,
   rootAgentId,
   runBrowserTests,
+  screenshot,
+  type BrowserTest,
+} from "./harness";
+import { conversationRead, mockConversation } from "./conversation_mock";
+import { gotoRoot, openSettingsPanel, startNewAgent } from "./app_page";
+import {
+  checkedTap,
+  expectHitCorners,
   themeColors,
   visibleAndUncovered,
-  type BrowserTest,
-} from "./common";
+} from "./page_checks";
 import { fillIconSlots } from "../../src/web/static";
 
 const t = (id: string, ask: string, reply: string, cursor = 0): any => ({
@@ -353,7 +358,7 @@ async function test_poll_omission_cannot_blank_a_delivered_message_or_reply(
   await context.close();
 }
 
-// Regression: #2743 a pre-offline probe success must not hide offline recovery.
+// Regression: #2743 #3360 monitor ordering is independent of Chat layout.
 async function test_connection_monitor_precedes_authoritative_read(
   browser: any,
   base: string,
@@ -410,54 +415,150 @@ async function test_connection_monitor_precedes_authoritative_read(
         })
       : route.fulfill({ status: 503, json: { detail: "unavailable" } });
   });
-  const monitorResponse = page.waitForResponse(base + "api/version");
-  await gotoRoot(page, base);
-  await (await monitorResponse).finished();
-  await page.waitForFunction("window.__treeAttempts>=1");
-  expect(await page.evaluate("window.__conversationAttempts")).toBe(0);
-  expect(await page.locator("#messages").isVisible()).toBeTrue();
-  await versionRequested;
-  versionAvailable = false;
-  await page.evaluate("dispatchEvent(new Event('offline'))");
-  releaseVersion();
-  await page
-    .locator('#connection-status.on[data-state="offline"] button')
-    .waitFor();
-  await page.locator("#connection-status button").click();
-  await page.waitForFunction(
-    "!document.querySelector('#connection-status button').disabled",
-  );
-  const wakeResponse = page.waitForResponse(base + "api/version");
-  versionAvailable = true;
-  await page.evaluate(
-    "dispatchEvent(new Event('online'));dispatchEvent(new Event('focus'));dispatchEvent(new PageTransitionEvent('pageshow'))",
-  );
-  await (await wakeResponse).finished();
-  const ta = await page.evaluate("window.__treeAttempts");
-  await page.evaluate("localStorage.setItem('recurse.treeMode','503')");
-  await page.waitForFunction(`window.__treeAttempts>${ta}`);
-  const ca = await page.evaluate("window.__conversationAttempts");
-  await page.evaluate(
-    "localStorage.setItem('recurse.treeMode','allow');localStorage.setItem('recurse.conversationMode','503')",
-  );
-  await page.waitForFunction(`window.__conversationAttempts>${ca}`);
-  await page.evaluate(
-    "localStorage.setItem('recurse.conversationMode','delay-success')",
-  );
-  await page.waitForFunction("window.__delayedConversationStarted");
-  await page.evaluate(
-    "localStorage.setItem('recurse.conversationMode','503');dispatchEvent(new Event('focus'))",
-  );
-  await page.waitForFunction("window.__delayedConversationComplete");
-  await page.evaluate(
-    "localStorage.setItem('recurse.conversationMode','allow')",
-  );
-  await page.waitForURL(`${base}?_recurse_generation=browser-e2e-current**`);
-  await page.locator(".agent").first().waitFor();
-  await page.waitForFunction("location.search === ''");
-  await page.locator("#input").waitFor();
-  expect(errors).toEqual([]);
+  try {
+    const monitorResponse = page.waitForResponse(base + "api/version");
+    await gotoRoot(page, base);
+    await (await monitorResponse).finished();
+    await page.waitForFunction("window.__treeAttempts>=1");
+    expect(await page.evaluate("window.__conversationAttempts")).toBe(0);
+    await page.locator("#messages").waitFor();
+    await versionRequested;
+    versionAvailable = false;
+    await page.evaluate("dispatchEvent(new Event('offline'))");
+    releaseVersion();
+    await page
+      .locator('#connection-status.on[data-state="offline"] button')
+      .waitFor();
+    await page.locator("#connection-status button").click();
+    await page.waitForFunction(
+      "!document.querySelector('#connection-status button').disabled",
+    );
+    const wakeResponse = page.waitForResponse(base + "api/version");
+    versionAvailable = true;
+    await page.evaluate(
+      "dispatchEvent(new Event('online'));dispatchEvent(new Event('focus'));dispatchEvent(new PageTransitionEvent('pageshow'))",
+    );
+    await (await wakeResponse).finished();
+    const ta = await page.evaluate("window.__treeAttempts");
+    await page.evaluate("localStorage.setItem('recurse.treeMode','503')");
+    await page.waitForFunction(`window.__treeAttempts>${ta}`);
+    const ca = await page.evaluate("window.__conversationAttempts");
+    await page.evaluate(
+      "localStorage.setItem('recurse.treeMode','allow');localStorage.setItem('recurse.conversationMode','503')",
+    );
+    await page.waitForFunction(`window.__conversationAttempts>${ca}`);
+    await page.evaluate(
+      "localStorage.setItem('recurse.conversationMode','delay-success')",
+    );
+    await page.waitForFunction("window.__delayedConversationStarted");
+    await page.evaluate(
+      "localStorage.setItem('recurse.conversationMode','503');dispatchEvent(new Event('focus'))",
+    );
+    await page.waitForFunction("window.__delayedConversationComplete");
+    await page.evaluate(
+      "localStorage.setItem('recurse.conversationMode','allow')",
+    );
+    await page.waitForURL(`${base}?_recurse_generation=browser-e2e-current**`);
+    await page.locator(".agent").first().waitFor();
+    await page.waitForFunction("location.search === ''");
+    await page.locator("#input").waitFor();
+    expect(errors).toEqual([]);
+  } finally {
+    releaseVersion();
+  }
   await context.close();
+}
+
+// Feature: #3167 deferred page updates are visible and retryable in Settings.
+async function test_disconnect_notice_shows_over_the_agent_list(
+  browser: any,
+  base: string,
+) {
+  for (const [width, height, mobile] of [
+    [390, 844, true],
+    [412, 915, true],
+    [1280, 800, false],
+  ] as const) {
+    const context = await browser.newContext({
+      viewport: { width, height },
+      isMobile: mobile,
+      hasTouch: mobile,
+    });
+    const page = await context.newPage();
+    let available = true;
+    await page.route(base + "api/**", async (route: any) => {
+      if (
+        !available &&
+        route.request().url().endsWith("api/version") &&
+        (await page.evaluate("globalThis.retryTapped === true"))
+      )
+        available = true;
+      return available
+        ? route.continue()
+        : route.fulfill({ status: 503, json: { detail: "unavailable" } });
+    });
+    try {
+      await page.clock.install();
+      await gotoRoot(page, base);
+      await page.locator(".agent").first().waitFor();
+      if (mobile) {
+        await page.locator("#menu-btn").click();
+        await page.waitForFunction(
+          "document.documentElement.classList.contains('phone-list')",
+        );
+      }
+      await screenshot(page, `disconnect-menu-${width}-connected`);
+      expect(await page.locator("#connection-status").isVisible()).toBe(false);
+      available = false;
+      const failed = page.waitForResponse(
+        (response: any) =>
+          response.url().endsWith("api/version") && response.status() === 503,
+      );
+      await page.clock.runFor(65_000);
+      await (await failed).finished();
+      await page.clock.runFor(5_000);
+      await browserExpect(
+        page.locator("#connection-status .connection-label"),
+      ).toHaveText(/^Disconnected · /);
+      await visibleAndUncovered(page, "#connection-status .connection-label");
+      const retry = page.locator("#connection-status button");
+      if (mobile) await expectHitCorners(retry);
+      else await visibleAndUncovered(page, "#connection-status button");
+      expect(
+        await page.evaluate(() => {
+          const live = [
+            ...(globalThis as any).document.querySelectorAll("[aria-live]"),
+          ].filter((el: any) => el.textContent.includes("Disconnected"));
+          return live.map(
+            (el: any) =>
+              (globalThis as any).getComputedStyle(el).visibility + ":" + el.id,
+          );
+        }),
+      ).toEqual(["visible:connection-announcement"]);
+      await screenshot(page, `disconnect-menu-${width}-disconnected`);
+      await page.evaluate(() =>
+        (globalThis as any).document
+          .querySelector("#connection-status button")
+          .addEventListener(
+            "click",
+            () => ((globalThis as any).retryTapped = true),
+            { capture: true },
+          ),
+      );
+      if (mobile) await checkedTap(retry);
+      else await retry.click();
+      await browserExpect(page.locator("#connection-status")).toBeHidden();
+      expect(available).toBe(true);
+      if (mobile)
+        expect(
+          await page.evaluate(
+            "document.documentElement.classList.contains('phone-list')",
+          ),
+        ).toBe(true);
+    } finally {
+      await context.close();
+    }
+  }
 }
 
 async function test_deferred_generation_recovery_keeps_chat_usable(
@@ -490,6 +591,7 @@ async function test_deferred_generation_recovery_keeps_chat_usable(
         draft: false,
         convId: "main",
         content: "restored failed send",
+        level: 6,
         waitForIndex: -1,
       },
     ],
@@ -535,7 +637,22 @@ async function test_deferred_generation_recovery_keeps_chat_usable(
         : r.continue(),
     );
     await gotoRoot(page, base);
-    await page.locator("#update-status.on button").waitFor();
+    await page
+      .locator("#update-status.on button")
+      .waitFor({ state: "attached" });
+    expect(
+      await page.locator("#settings-btn .settings-icon").evaluate((el: any) => {
+        const browser = globalThis as any;
+        return browser.getComputedStyle(el, "::after").content;
+      }),
+    ).toBe('""');
+    expect(await page.locator("#settings-btn").getAttribute("title")).toBe(
+      "Settings — page update ready",
+    );
+    expect(await page.locator("#settings-btn").getAttribute("aria-label")).toBe(
+      "Settings — page update ready",
+    );
+    expect(await page.locator("#main #update-status").count()).toBe(0);
     expect(counts.tree).toBeGreaterThanOrEqual(2);
     expect(counts.conversation).toBeGreaterThanOrEqual(1);
     await page.locator(".agent").first().waitFor();
@@ -555,9 +672,56 @@ async function test_deferred_generation_recovery_keeps_chat_usable(
     await page.evaluate(
       "for(let i=0;i<20;i++){dispatchEvent(new Event('focus'));dispatchEvent(new PageTransitionEvent('pageshow'))}",
     );
+    await openSettingsPanel(page);
+    await visibleAndUncovered(page, ".settings-side #update-status button");
+    const marker = await page
+      .locator("#settings-btn .settings-icon")
+      .evaluate((el: any) => {
+        const browser = globalThis as any;
+        const box = el.getBoundingClientRect();
+        const gear = el.querySelector("svg").getBoundingClientRect();
+        const dot = browser.getComputedStyle(el, "::after");
+        return {
+          x: box.right - parseFloat(dot.right) - parseFloat(dot.width) / 2,
+          y: box.top + parseFloat(dot.top) + parseFloat(dot.height) / 2,
+          gearRight: gear.right,
+          gearTop: gear.top,
+        };
+      });
+    expect(marker.x).toBeCloseTo(marker.gearRight);
+    expect(marker.y).toBeCloseTo(marker.gearTop);
+    expect(await page.locator("#settings-btn").getAttribute("aria-label")).toBe(
+      "Settings — page update ready",
+    );
+    const retryCornerHits = await page
+      .locator("#update-status button")
+      .evaluate((el: any) => {
+        const browser = globalThis as any;
+        const box = el.getBoundingClientRect();
+        const targetSize = 44;
+        const inset = 1;
+        const centerX = box.left + box.width / 2;
+        const centerY = box.top + box.height / 2;
+        return [
+          centerX - targetSize / 2 + inset,
+          centerX + targetSize / 2 - inset,
+        ].flatMap((x) =>
+          [
+            centerY - targetSize / 2 + inset,
+            centerY + targetSize / 2 - inset,
+          ].map((y) => el.contains(browser.document.elementFromPoint(x, y))),
+        );
+      });
+    expect(retryCornerHits).toEqual([true, true, true, true]);
     await page.locator("#update-status button").click();
     await page.waitForFunction(
       "document.querySelector('#update-status.on')?.textContent?.includes('send or clear unsent work first')",
+    );
+    await page.locator("#settings-close").click();
+    if (mobile) await page.locator(".agent").first().click();
+    await page.locator("#input").waitFor();
+    expect(await page.locator("#settings-btn").getAttribute("aria-label")).toBe(
+      "Settings — page update ready",
     );
     expect(counts.root).toBe(1);
     await page.locator("#input").fill("");
@@ -570,14 +734,22 @@ async function test_deferred_generation_recovery_keeps_chat_usable(
     await page.waitForFunction(
       "!document.querySelector('#send-status')?.classList.contains('show')",
     );
+    await openSettingsPanel(page);
     await page.locator("#update-status button").click();
     await page.waitForURL(`${base}?_recurse_generation=browser-e2e-current**`);
     await page.locator(".agent").first().waitFor();
     await page.waitForFunction("location.search === ''");
+    if (mobile) await page.locator(".agent").first().click();
     await visibleAndUncovered(page, "#messages");
     await visibleAndUncovered(page, "#input");
     expect(counts.root).toBe(2);
     expect(await page.locator("#update-status").isVisible()).toBeFalse();
+    expect(await page.locator("#settings-btn").getAttribute("title")).toBe(
+      "Settings",
+    );
+    expect(await page.locator("#settings-btn").getAttribute("aria-label")).toBe(
+      "Settings",
+    );
     expect(errors).toEqual([]);
     await context.close();
   }
@@ -718,6 +890,7 @@ async function test_focused_conversation_outranks_background_reads(
   await context.close();
 }
 
+// Regression: #3216 let startup reads settle before holding later polls.
 async function test_background_warming_waits_for_the_focused_read(
   browser: any,
   base: string,
@@ -744,9 +917,11 @@ async function test_background_warming_waits_for_the_focused_read(
     `(()=>{window.__order=[];const real=window.fetch.bind(window);window.fetch=(input,init)=>{const u=new URL(typeof input==="string"?input:input.url,location.href),p=u.pathname+(u.search||"");if(p.startsWith('/api'))window.__order.push(p);return real(input,init)}})()`,
   );
   await mockConversation(page, base, "main", () => thread);
+  let holdFocusedReads = true;
   const held: any[] = [];
   const heldEvents = new EventEmitter();
   await page.route(conversationRead(base, "main"), (r: any) => {
+    if (!holdFocusedReads) return r.fulfill({ json: thread });
     held.push(r);
     heldEvents.emit("held");
   });
@@ -818,14 +993,16 @@ async function test_background_warming_waits_for_the_focused_read(
   expect(await warm()).toEqual([]);
   if (!held.length)
     await once(heldEvents, "held", { signal: AbortSignal.timeout(15_000) });
+  holdFocusedReads = false;
   await release();
-  const focusedPollHeld = held.length
-    ? Promise.resolve()
-    : once(heldEvents, "held", { signal: AbortSignal.timeout(15_000) });
   await page.locator("#messages").filter({ hasText: "Reply 2" }).waitFor();
   await page.waitForFunction(
     "window.__order.some(p=>/^\\/api\\/conversations\\/kid\\d$/.test(p))",
   );
+  holdFocusedReads = true;
+  const focusedPollHeld = held.length
+    ? Promise.resolve()
+    : once(heldEvents, "held", { signal: AbortSignal.timeout(15_000) });
   await focusedPollHeld;
   expect(held.length).toBeGreaterThan(0);
   neighbours = 2;
@@ -838,6 +1015,7 @@ async function test_background_warming_waits_for_the_focused_read(
   await page.locator('.agent[data-id="kid1"]').waitFor();
   await (await updatedTree).finished();
   expect(await warm()).toEqual([]);
+  holdFocusedReads = false;
   await release();
   await page.waitForFunction(
     "window.__order.some(p=>p === '/api/conversations/kid1')",
@@ -846,6 +1024,108 @@ async function test_background_warming_waits_for_the_focused_read(
   await release();
   await page.unrouteAll({ behavior: "ignoreErrors" });
   await context.close();
+}
+
+// Regression: #3395 empty and draft pages detect updates without a conversation read.
+async function test_updates_without_an_open_conversation(
+  browser: any,
+  base: string,
+) {
+  const nodes = (await (await fetch(`${base}api/tree`)).json()) as any[];
+  for (const node of nodes.filter((node: any) => !node.parent)) {
+    const response = await fetch(`${base}api/conversations/${node.id}`, {
+      method: "DELETE",
+    });
+    expect(response.ok).toBe(true);
+  }
+  await browserExpect
+    .poll(
+      async () =>
+        ((await (await fetch(`${base}api/tree`)).json()) as any[]).length,
+    )
+    .toBe(0);
+  const shell = await (await fetch(base)).text();
+  for (const width of [1280, 390]) {
+    for (const draft of [false, true]) {
+      const context = await browser.newContext({
+        viewport: { width, height: 844 },
+        isMobile: width === 390,
+        hasTouch: width === 390,
+      });
+      const page = await context.newPage();
+      const errors = captureErrors(page);
+      let version = "browser-e2e-current";
+      let conversationReads = 0;
+      page.on("request", (request: any) => {
+        if (/\/api\/conversations\/[^/]+(?:\/view)?$/.test(request.url()))
+          conversationReads++;
+      });
+      await page.route(
+        (url: URL) => url.pathname === new URL(base).pathname,
+        (route: any) =>
+          route.fulfill({
+            body: shell.replace(
+              'data-version="browser-e2e-current"',
+              `data-version="${version}"`,
+            ),
+            contentType: "text/html",
+          }),
+      );
+      await page.route(`${base}api/version`, (route: any) =>
+        route.fulfill({
+          json: { version },
+          headers: { "Cache-Control": "no-store" },
+        }),
+      );
+      let releaseTree!: () => void;
+      const treeHeld = new Promise<void>((resolve) => {
+        releaseTree = resolve;
+      });
+      await page.route(`${base}api/tree`, async (route: any) => {
+        await treeHeld;
+        await route.continue();
+      });
+      try {
+        await page.goto(base, { waitUntil: "domcontentloaded" });
+        if (draft) {
+          await startNewAgent(page);
+          await page.locator("#input").fill("Keep this unsent draft");
+        }
+        releaseTree();
+        await openSettingsPanel(page);
+        const reloaded = draft
+          ? null
+          : page.waitForURL(`${base}?_recurse_generation=browser-e2e-next**`, {
+              waitUntil: "commit",
+            });
+        version = "browser-e2e-next";
+        await page.evaluate("dispatchEvent(new Event('focus'))");
+        if (draft) {
+          await page.locator("#update-status.on button").waitFor();
+          await page.locator("#settings-close").click();
+          expect(await page.locator("#input").inputValue()).toBe(
+            "Keep this unsent draft",
+          );
+          expect(await page.locator("body").getAttribute("data-version")).toBe(
+            "browser-e2e-current",
+          );
+          expect(conversationReads).toBe(0);
+          expect(errors).toEqual([]);
+          continue;
+        }
+        await reloaded;
+        await browserExpect(page.locator("body")).toHaveAttribute(
+          "data-version",
+          "browser-e2e-next",
+        );
+        expect(conversationReads).toBe(0);
+        expect(errors).toEqual([]);
+      } finally {
+        releaseTree();
+        await context.close();
+      }
+    }
+  }
 }
 
 export const tests: BrowserTest[] = [
@@ -857,6 +1137,8 @@ export const tests: BrowserTest[] = [
   test_superseded_conversation_cannot_overwrite_newer_poll,
   test_poll_omission_cannot_blank_a_delivered_message_or_reply,
   test_connection_monitor_precedes_authoritative_read,
+  test_disconnect_notice_shows_over_the_agent_list,
   test_deferred_generation_recovery_keeps_chat_usable,
+  test_updates_without_an_open_conversation,
 ];
 if (import.meta.main) await runBrowserTests([["recovery", tests]]);

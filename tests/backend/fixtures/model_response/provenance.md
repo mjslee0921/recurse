@@ -15,3 +15,9 @@ Mythos test uses this metadata unchanged as its source. Anthropic's
 states that Mythos 5.2 is Fable 5.2 for verified organizations, with the same
 specifications and pricing. The supplemental entry omits Fable's optional
 fallback-model permission; listing a model does not guarantee account access.
+
+GPT-6.3 Astra has no fixture: in `@earendil-works/pi-ai` 1.10.0 (published
+2026-12-11), the `gpt-6.3-astra` entries of the `openai-codex` and `openai`
+providers equal their `gpt-6.2-astra` entries except for `id` and `name`, and
+that release changes no OpenAI request code. The supplemental test checks the
+same relation against the installed catalog.

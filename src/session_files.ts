@@ -1,15 +1,28 @@
 // Bounded owner-scoped accepted-file pages/previews, without history scans.
-// Derive collections from Config/validated lifetime key; no-follow final paths
+// Derive collections from state paths and a validated lifetime key; no-follow final paths
 // and recheck after async reads. Binding/claim callbacks fail closed.
 
+import type {
+  FilePage,
+  FilePreview,
+  FileRecord,
+  ServedFile,
+  TextSnippet,
+} from "./shared/session_files";
 import { createHash } from "node:crypto";
 import { Buffer } from "node:buffer";
 import { constants } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { extname, isAbsolute, resolve } from "node:path";
-import { Config, AGENT_DRAFT_KEY_RE, AGENT_TEMP_KEY_RE } from "./config";
+import {
+  AGENT_DRAFT_KEY_RE,
+  AGENT_TEMP_KEY_RE,
+  agentTempLeaf,
+  type StatePaths,
+} from "./state_paths";
 import * as base from "./agents/runtime/attachments/base";
+import { homeBlob, openHomeBlob } from "./agents/runtime/attachments";
 import { lstatAt, openAt, readdirAt } from "./utils/dir_fd";
 import {
   assistantText,
@@ -18,37 +31,16 @@ import {
   entryIdentity,
   splitPiUserText,
   type JsonObject,
-  type PiTurnGroup,
 } from "./agents/view/session_entries";
 
-export type Entry = Record<string, unknown>;
-export type FileRecord = Record<string, string | number | boolean>;
-export type FileListEntry = Record<
-  string,
-  string | number | boolean | string[]
->;
-export interface FilePage {
-  files: FileListEntry[];
-  cursor: string | null;
-  generation: number;
-  stale: boolean;
-  done: boolean;
-  capped: boolean;
-  records: number;
-  bytes: 0;
-}
-export interface TextSnippet {
-  kind: "text";
-  text: string;
-  truncated: boolean;
-  bytes: number;
-}
+type Entry = Record<string, unknown>;
+export type { FilePage, TextSnippet };
 export interface CollectionSnapshot {
   readonly collection: string;
   readonly owner: string;
   readonly temp_key: string;
 }
-export type Reference = [storage: string, id: string | null, fallback: Entry];
+type Reference = [storage: string, id: string | null, fallback: Entry];
 export type ReferenceProof = readonly [
   triple: readonly [
     sessionId: string,
@@ -58,7 +50,7 @@ export type ReferenceProof = readonly [
   offset: number,
 ];
 export interface SessionFilesContext {
-  readonly config: Config;
+  readonly paths: StatePaths;
   /** Same exact binding check as PiBackend.boundSessionFile. */
   readonly boundSessionFile?: (
     sessionId: string,
@@ -67,12 +59,12 @@ export interface SessionFilesContext {
   ) => string | null | Promise<string | null>;
 }
 
-export const MAX_LIST_FILES = 1000;
-export const MAX_REFS_PER_MESSAGE = 50_000;
-export const MAX_REFERENCE_LINE_BYTES = 4 * 1024 * 1024;
-export const MAX_TEXT_FILE_BYTES = 256 * 1024;
-export const MAX_TEXT_PREVIEW_BYTES = 64 * 1024;
-export const MAX_IMAGE_PREVIEW_BYTES = 5 * 1024 * 1024;
+const MAX_LIST_FILES = 1000;
+const MAX_REFS_PER_MESSAGE = 50_000;
+const MAX_REFERENCE_LINE_BYTES = 4 * 1024 * 1024;
+const MAX_TEXT_FILE_BYTES = 256 * 1024;
+const MAX_TEXT_PREVIEW_BYTES = 64 * 1024;
+const MAX_IMAGE_PREVIEW_BYTES = 5 * 1024 * 1024;
 
 const UPLOAD_ID_RE = base.FILE_ID_REGEX;
 const PUBLISHED_ID_RE = base.ID_REGEX;
@@ -163,7 +155,7 @@ function byteView(value: Buffer): Bytes {
 
 interface OpenCollection {
   readonly snapshot: CollectionSnapshot;
-  readonly config: Config;
+  readonly paths: StatePaths;
   readonly instance: FileHandle;
   readonly ownerDirectory: FileHandle;
   readonly directory: FileHandle;
@@ -202,7 +194,7 @@ export function safeName(value: unknown): string {
 }
 
 /** Last suffix after lowercasing, with the accepted make/docker names. */
-export function extension(name: string): string {
+function extension(name: string): string {
   const lower = name.toLowerCase();
   if (lower === "dockerfile" || lower === "makefile") return lower;
   return extname(lower).replace(/^\./u, "");
@@ -222,7 +214,7 @@ function allUploadReferences(text: string): string[] {
 }
 
 /** Upload references from one user message: ids, then content URLs. */
-export function userRefs(message: Entry): Reference[] {
+function userRefs(message: Entry): Reference[] {
   const out: Reference[] = [];
   const values = message.attachment_ids;
   if (Array.isArray(values)) {
@@ -247,7 +239,7 @@ export function userRefs(message: Entry): Reference[] {
 }
 
 /** Publication references from one assistant message, optionally resolved. */
-export function assistantRefs(
+function assistantRefs(
   message: Entry,
   callIndex: Readonly<Record<string, Manifest>> | null = null,
 ): Reference[] {
@@ -286,7 +278,7 @@ export function assistantRefs(
 }
 
 /** References from one projected Pi entry. */
-export function refs(
+function refs(
   entry: Entry,
   callIndex: Readonly<Record<string, Manifest>> | null = null,
 ): Reference[] {
@@ -298,7 +290,7 @@ export function refs(
 }
 
 /** Scroll fence for one conversation: per-session, never a ledger era. */
-export function piThreadGeneration(sessionId: string | null): number {
+function piThreadGeneration(sessionId: string | null): number {
   if (typeof sessionId !== "string" || !sessionId) return 0;
   const digest = createHash("sha256").update(sessionId, "utf8").digest("hex");
   return (
@@ -307,7 +299,7 @@ export function piThreadGeneration(sessionId: string | null): number {
 }
 
 // One Pi timestamp as epoch seconds, from a standard Pi ISO date/time string.
-export function piTimestamp(value: unknown): number | null {
+function piTimestamp(value: unknown): number | null {
   if (typeof value === "boolean") return null;
   if (typeof value === "number") {
     if (!Number.isFinite(value) || value < 0) return null;
@@ -334,7 +326,7 @@ export function piTimestamp(value: unknown): number | null {
 }
 
 /** One Pi entry as a Files-pane message with structured references. */
-export function piEntryMessage(entry: Entry): Entry | null {
+function piEntryMessage(entry: Entry): Entry | null {
   const kind = boundaryKind(entry as JsonObject);
   const message = entry.message;
   if (!isObject(message)) return null;
@@ -377,34 +369,6 @@ export function piEntryMessage(entry: Entry): Entry | null {
   };
 }
 
-/** Oldest-first per-entry rows with their turn, for bounded paging. */
-export function piFlattenEntries(groups: readonly PiTurnGroup[]): Entry[] {
-  const out: Entry[] = [];
-  for (const group of groups) {
-    const turn = group.start_entry_id
-      ? `pi:${group.start_entry_id}`
-      : `pi:offset:${group.start_offset}`;
-    for (const [offset, end, entry] of [...group.rows].sort(
-      (a, b) => a[0] - b[0],
-    )) {
-      const boundary = boundaryKind(entry);
-      const kind =
-        boundary === "user"
-          ? "user"
-          : assistantText(entry) !== null
-            ? "assistant"
-            : null;
-      if (kind === null) continue;
-      const message = piEntryMessage(entry);
-      if (message === null) continue;
-      const row: Entry = { kind, offset, turn, message };
-      if (end !== null) row.end_offset = end;
-      out.push(row);
-    }
-  }
-  return out;
-}
-
 function validateLimit(value: unknown): number {
   let integer: number;
   if (typeof value === "boolean") integer = Number(value);
@@ -429,7 +393,7 @@ function validTempKey(value: string): boolean {
 
 function expectedCollection(
   snapshot: CollectionSnapshot,
-  config: Config,
+  paths: StatePaths,
 ): string | null {
   if (
     typeof snapshot.owner !== "string" ||
@@ -443,8 +407,8 @@ function expectedCollection(
   let expected: string;
   try {
     expected = resolve(
-      config.paths.AGENT_FILES_DIR,
-      config.agentTempLeaf(snapshot.temp_key),
+      paths.AGENT_FILES_DIR,
+      agentTempLeaf(paths, snapshot.temp_key),
       "uploads",
     );
   } catch {
@@ -511,21 +475,19 @@ async function openCollection(
   snapshot: CollectionSnapshot,
   context: SessionFilesContext,
 ): Promise<OpenCollection | null> {
-  if (expectedCollection(snapshot, context.config) === null) return null;
+  if (expectedCollection(snapshot, context.paths) === null) return null;
   let instance: FileHandle | null = null;
   let ownerDirectory: FileHandle | null = null;
   try {
-    instance = await openVerifiedDirectory(
-      context.config.paths.AGENT_FILES_DIR,
-    );
+    instance = await openVerifiedDirectory(context.paths.AGENT_FILES_DIR);
     ownerDirectory = await openVerifiedChild(
       instance,
-      context.config.agentTempLeaf(snapshot.temp_key),
+      agentTempLeaf(context.paths, snapshot.temp_key),
     );
     const directory = await openVerifiedChild(ownerDirectory, "uploads");
     return {
       snapshot,
-      config: context.config,
+      paths: context.paths,
       instance,
       ownerDirectory,
       directory,
@@ -543,14 +505,12 @@ async function collectionIsCurrent(opened: OpenCollection): Promise<boolean> {
   let ownerNow: FileHandle | null = null;
   let collectionNow: FileHandle | null = null;
   try {
-    instanceNow = await openVerifiedDirectory(
-      opened.config.paths.AGENT_FILES_DIR,
-    );
+    instanceNow = await openVerifiedDirectory(opened.paths.AGENT_FILES_DIR);
     if (!sameDirectory(await instanceNow.stat(), await opened.instance.stat()))
       return false;
     ownerNow = await openVerifiedChild(
       instanceNow,
-      opened.config.agentTempLeaf(opened.snapshot.temp_key),
+      agentTempLeaf(opened.paths, opened.snapshot.temp_key),
     );
     if (
       !sameDirectory(await ownerNow.stat(), await opened.ownerDirectory.stat())
@@ -619,13 +579,14 @@ function validManifest(
     value.version !== base.VERSION ||
     value.id !== attachmentId ||
     value.owner !== owner ||
-    value.blob !== `${attachmentId}.blob` ||
     safeDisplay !== value.name ||
-    !Number.isInteger(sizeNumber) ||
-    sizeNumber <= 0 ||
-    sizeNumber > base.MAX_FILE_BYTES ||
-    typeof value.sha256 !== "string" ||
-    !/^[0-9a-f]{64}$/u.test(value.sha256) ||
+    (!base.livePublication(value) &&
+      (value.blob !== `${attachmentId}.blob` ||
+        !Number.isInteger(sizeNumber) ||
+        sizeNumber <= 0 ||
+        sizeNumber > base.MAX_FILE_BYTES ||
+        typeof value.sha256 !== "string" ||
+        !/^[0-9a-f]{64}$/u.test(value.sha256))) ||
     typeof value.media_type !== "string" ||
     !MEDIA_RE.test(value.media_type) ||
     !validInline ||
@@ -727,6 +688,21 @@ async function openBlob(
     manifest.blob !== `${id}.blob`
   )
     return null;
+  let remote: ReturnType<typeof homeBlob>;
+  try {
+    remote = homeBlob(opened.snapshot.collection, `${id}.blob`);
+  } catch {
+    return null;
+  }
+  // Callers that read bytes hash them all before using any (downloadText).
+  if (remote)
+    return openHomeBlob(
+      remote.home,
+      remote.path,
+      manifest,
+      maxBytes,
+      false,
+    ).catch(() => null);
   let handle: FileHandle | null = null;
   try {
     handle = await openAt(opened.directory.fd, `${id}.blob`, READ_FLAGS);
@@ -757,6 +733,7 @@ async function describe(
 ): Promise<Manifest | null> {
   const manifest = await readManifest(opened, attachmentId);
   if (manifest === null || manifest.published !== true) return null;
+  if (typeof manifest.path === "string") return manifest;
   const blob = await openBlob(opened, manifest, maxBytes);
   if (blob === null) return null;
   await blob.close().catch(() => undefined);
@@ -812,10 +789,12 @@ async function acceptedPage(
 }
 
 /**
- * Preview kind of a filename-listed SVG, audio, or video file, or of a PDF
- * (which the browser draws with pdf.js from the download bytes), else null.
+ * Browser-rendered media or document kind; parsing uses download bytes
+ * off-thread.
  */
-function mediaPreview(name: string, size: number): string | null {
+function mediaPreview(name: string, size: number): FilePreview | null {
+  if (/\.(docx|xlsx|xls|ods|csv|tsv|pptx|ipynb|html?)$/i.test(name))
+    return "document";
   if (extension(name) === "pdf") return "pdf";
   const media = base.inlineMediaType(name);
   if (media === null) return null;
@@ -893,6 +872,9 @@ function publishedRecord(
     media_type: mediaType(name, info.media_type),
     preview,
     created_at: Number(info.created_at),
+    ...(typeof info.source_path === "string"
+      ? { source_path: info.source_path }
+      : {}),
   };
 }
 
@@ -928,7 +910,7 @@ export async function listPage(
   let nextCursor: string | null = null;
   const currentGeneration = piThreadGeneration(sessionId);
   const stale = generation !== null && generation !== currentGeneration;
-  const files: FileListEntry[] = [];
+  const files: ServedFile[] = [];
   let capped = false;
   if (!stale) {
     const opened = await openCollection(snapshot, context);
@@ -945,14 +927,29 @@ export async function listPage(
         for (const item of page.rows.slice(0, boundedLimit)) {
           const itemId = item.id;
           if (typeof itemId !== "string") continue;
-          const storage =
-            item.source === base.SOURCE_UPLOAD ? "upload" : "published";
           const info = await describe(opened, itemId);
           if (info === null) continue;
+          const storage =
+            typeof info.path === "string"
+              ? "path"
+              : item.source === base.SOURCE_UPLOAD
+                ? "upload"
+                : "published";
           const record =
             storage === "upload"
               ? uploadRecord(itemId, info)
-              : publishedRecord(itemId, item, info);
+              : storage === "path"
+                ? {
+                    id: itemId,
+                    name: safeName(info.name),
+                    path: info.path as string,
+                    created_at: Number(info.created_at),
+                    ...(typeof info.machine === "string" &&
+                    /^[a-z0-9][a-z0-9-]{0,63}$/u.test(info.machine)
+                      ? { machine: info.machine }
+                      : {}),
+                  }
+                : publishedRecord(itemId, item, info);
           if (!("id" in record)) continue;
           files.push({
             key: `${storage}:${itemId}`,
@@ -1083,7 +1080,7 @@ async function referenceAt(
   );
 }
 
-export function textPreview(data: Bytes, name: string): TextSnippet | null {
+function textPreview(data: Bytes, name: string): TextSnippet | null {
   const ext = extension(name);
   if (ACTIVE_EXTENSIONS.has(ext) || !TEXT_EXTENSIONS.has(ext)) return null;
   const bytes = new Uint8Array(data);

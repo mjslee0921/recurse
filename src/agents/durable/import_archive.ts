@@ -14,7 +14,8 @@ import { importPiSession, type PiImportOptions } from "./import_pi_session";
 import { openWorkerSqliteStorage, SqliteWorker } from "./sqlite_worker";
 import type { AgentArchive, ArchivedAgent } from "./archive";
 import { sanitizeImportedProcesses } from "./revive_processes.ts";
-import { retirePath } from "../../utils/trash_sweep";
+import { retirePath } from "../../utils/trash-sweep";
+import { isEffortLevel } from "../../shared/effort_levels";
 
 export const MAX_REVIVE_BYTES = 256 * 1024 * 1024;
 const MAX_META_BYTES = 64 * 1024;
@@ -23,7 +24,7 @@ const record = (v: unknown): v is Record<string, unknown> =>
 const text = (v: unknown) => (typeof v === "string" ? v : null);
 
 /** Admission errors are actionable refusals, not an opaque server error. */
-export class ArchiveImportRefused extends Error {
+class ArchiveImportRefused extends Error {
   override name = "ArchiveImportRefused";
 }
 function refuse(message: string): never {
@@ -89,7 +90,35 @@ async function copyFile(
   }
 }
 
-export interface ImportArchiveOptions {
+/** Check a copied store opens here, then drop the source's process
+ * ownership. `recurse import` shares these steps with external revive. */
+export async function admitCopiedStore(
+  worker: SqliteWorker,
+  path: string,
+): Promise<void> {
+  const db = await worker.openDatabase(path);
+  try {
+    const version = await db.get<{ version: number }>(
+      "SELECT version FROM durable_schema WHERE singleton = 1",
+    );
+    // Invariant: Older schemas migrate when the copy opens; the source
+    // stays as is.
+    if (!version || version.version > CURRENT_SQLITE_SCHEMA_VERSION)
+      refuse(
+        `Durable schema version ${version?.version ?? "missing"} cannot be opened by this instance (supported: up to ${CURRENT_SQLITE_SCHEMA_VERSION}).`,
+      );
+    const check = await db.get<{ quick_check: string }>("PRAGMA quick_check");
+    if (check?.quick_check !== "ok")
+      refuse(
+        "Revive source is not a complete, valid Durable store; use a closed store.",
+      );
+    await sanitizeImportedProcesses(db);
+  } finally {
+    await db.close();
+  }
+}
+
+interface ImportArchiveOptions {
   archive: AgentArchive;
   trashDir: string;
   models: Models;
@@ -196,28 +225,7 @@ export async function importArchive(
         );
       if (JSON.stringify(await fingerprint()) !== before)
         refuse("Revive source changed while being copied; use a closed store.");
-      const db = await worker.openDatabase(join(store, "session.sqlite"));
-      try {
-        const version = await db.get<{ version: number }>(
-          "SELECT version FROM durable_schema WHERE singleton = 1",
-        );
-        // Invariant: Older schemas migrate when the copy opens; the source
-        // stays as is.
-        if (!version || version.version > CURRENT_SQLITE_SCHEMA_VERSION)
-          refuse(
-            `Durable schema version ${version?.version ?? "missing"} cannot be opened by this instance (supported: up to ${CURRENT_SQLITE_SCHEMA_VERSION}).`,
-          );
-        const check = await db.get<{ quick_check: string }>(
-          "PRAGMA quick_check",
-        );
-        if (check?.quick_check !== "ok")
-          refuse(
-            "Revive source is not a complete, valid Durable store; use a closed store.",
-          );
-        await sanitizeImportedProcesses(db);
-      } finally {
-        await db.close();
-      }
+      await admitCopiedStore(worker, join(store, "session.sqlite"));
       const storage = await openWorkerSqliteStorage(
         worker,
         join(store, "session.sqlite"),
@@ -259,13 +267,7 @@ export async function importArchive(
       top_level: true,
       model: text(meta.model) ?? text(stored.model),
       effort: text(meta.effort) ?? text(stored.effort),
-      level:
-        typeof metaLevel === "number" &&
-        Number.isInteger(metaLevel) &&
-        metaLevel >= 1 &&
-        metaLevel <= 5
-          ? metaLevel
-          : null,
+      level: isEffortLevel(metaLevel) ? metaLevel : null,
       workdir: text(meta.workdir) ?? text(stored.cwd),
       created: null,
       archived: Date.now() / 1000,

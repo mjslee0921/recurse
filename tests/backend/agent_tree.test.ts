@@ -18,7 +18,7 @@ import {
   type AgentTreeDeps,
   type SpawnOutcome,
 } from "../../src/agents/agent_tree";
-import { AgentClosed, MailboxFull } from "../../src/agents/agent_store";
+import { AgentClosed, MailboxFull } from "../../src/agents/storage/agent_store";
 import { ParkedActions } from "../../src/agents/compaction";
 import { ValueError, KeyError } from "../../src/agents/runtime/agent_node";
 import { PiRPCError } from "../../src/agents/runtime/pi_protocol";
@@ -27,7 +27,7 @@ import {
   type RuntimeLogRecord,
 } from "../../src/observability/runtime_logging";
 import { PiSessionRetirement } from "../../src/pi_session_retirement";
-import { pyCompactJson } from "../../src/utils/py_compact_json";
+import { pyCompactJson } from "../../src/utils/python-json";
 import { Cancelled } from "../../src/utils/tasks";
 import { buildWorld, counter } from "./fixtures/agent_node/world";
 import { switchoverWorld, until } from "./fixtures/durable_host/host";
@@ -161,6 +161,13 @@ function setup() {
   });
   const deps: AgentTreeDeps = {
     conversations: world.conversations,
+    configActions: {
+      withConfigurationMetadataGuard: (cid, fn) =>
+        world.conversations.withTitleGuard(cid, (token) =>
+          fn(token, token, {}),
+        ),
+      requestMute: () => {},
+    },
     nodes: {
       existing: (cid: string) => (nodes.get(cid) ?? null) as never,
       retiring: (cid: string) => (script.retiring ?? []).includes(cid),
@@ -188,12 +195,12 @@ function setup() {
         if (!world.conversations.load(cid) || !nodes.has(cid)) return null;
         if (!(await nodes.get(cid)!.clear({ cfg: cid }))) return null;
         await tree.clearConversationMetadata(cid);
-        return { ok: true };
+        return { id: cid, action: "clear", queued: false };
       },
       compact: async (cid) => {
         if (!world.conversations.load(cid) || !nodes.has(cid)) return null;
         await nodes.get(cid)!.compact({ cfg: cid });
-        return { ok: true };
+        return { id: cid, action: "compact", queued: false };
       },
     },
     prompts: {
@@ -225,7 +232,8 @@ function setup() {
         if (o.origin !== undefined) kw.origin = o.origin;
         if (o.sender !== undefined) kw.sender = o.sender;
         if (o.source !== undefined) kw.source = o.source;
-        if (o.start !== undefined) kw.start = o.start;
+        if (o.requestLegacyRun !== undefined)
+          kw.requestLegacyRun = o.requestLegacyRun;
         calls.push(["deliver", cid, content, kw]);
         if (script.deliverHook) return script.deliverHook(cid, content);
         const s = (script.deliver ?? {})[cid];

@@ -1,137 +1,136 @@
-// Thin lifecycle/message/view routes over owner services.
-// Gate views before existence checks; focused SSE follows durable commits.
-// Bind service creates under lease; roll back lost races.
+// Lifecycle/message/view routes over owner services; focused reads never wait for Git.
+// Gate views (and narrowed callers' reach) before existence checks; focused SSE follows durable commits.
+// Skills revalidate list and context together; a context change invalidates both.
 // Relayed text is always agent input; audit its forwarding key separately.
 
-import { createHash } from "node:crypto";
+import type {
+  ThinkingText,
+  TokenUsage,
+  TurnPrompt,
+} from "../shared/inspector_types";
+import type { FilePage, TextSnippet } from "../shared/session_files";
+import type { ConversationRead } from "../shared/conversation_read";
+import type { ViewPage } from "../shared/conversation_view";
 import { validBackendKeyName } from "../auth/backend_keys";
-import { keyedLabel } from "../backends/label";
-import { pyStrip } from "../auth/provider_store";
-import {
-  SERVICE_CREATE_MAX_ACTIVE,
-  SERVICE_MESSAGE_MAX_CHARS,
-  validateServicePolicy,
-  type ServicePolicy,
-} from "../auth/service";
-import { EFFORT_MAX_LEVEL, EFFORT_MIN_LEVEL } from "../config";
-import {
-  ExternalKeyConflict,
-  ServiceStorageUnavailable,
-  cleanTitleOrder,
-  stripPendingKeys,
-  validateExternalKey,
-} from "../agents/conversation_store";
-import { linkedPrList } from "../agents/conversation_prs";
-import { TreeLifecycleBusy } from "../agents/mutation_guard";
+import { keyedLabel } from "../shared/backend_label";
+import { pyStrip, SERVICE_MESSAGE_MAX_CHARS, type ApiKey } from "../auth";
+import { EFFORT_LEVEL_RANGE, isEffortLevel } from "../shared/effort_levels";
+import { cleanTitleOrder, stripPendingKeys } from "../agents/storage";
+import type { Tags } from "../shared/agent_metadata/index";
+import { TreeLifecycleBusy } from "../agents/lifecycle";
 import { AttachmentError } from "../agents/runtime/attachments/base";
-import { pyTruthy } from "../agents/runtime/turn_prep";
-import { CLIENT_KEY_RE } from "../agents/supervisor/delivery";
-import {
-  CompletedReplyCursorError,
-  CompletedReplyCursorExpired,
-  CompletedReplyStorageUnavailable,
-} from "../agents/view/reader";
-import {
-  cleanBaseRef,
-  DIFF_REQUEST_TIMEOUT_MS,
-  unavailableDiff,
-} from "../workdir_git";
-import { timed, timingDetail } from "../observability/request_timing";
-import { prIdentity } from "../pull_request";
+import { pyTruthy } from "../agents/runtime";
 import {
   INFO,
+  WARNING,
   logEvent,
+  logException,
   type RuntimeLogger,
 } from "../observability/runtime_logging";
 import { cleanTitle } from "../title_text";
+import { modelStep } from "../utils";
 import { conditionalJson } from "./caching";
+import { creationTags } from "./tags";
 import { compactConversation } from "./compact";
 import { conversationEvents } from "./conversation_events";
-import { createMessageSender } from "./deliver_message";
-import { jsonObjectBody } from "./request_body";
+import {
+  codePoints,
+  dictBody,
+  errorName,
+  header,
+  isValueError,
+  noStore,
+  queryStr,
+} from "./conversation_request";
+import { createLiveSteerCheck, createMessageSender } from "./deliver_message";
 import {
   agentMarked,
-  serviceOwnsRequest,
-  servicePrincipalOf,
-  serviceRequestPolicy,
+  authMethod,
+  callerAgent,
+  isOperator,
 } from "./request_auth";
-import { HttpError, jsonResponse, type Exchange, type Router } from "./router";
-
-export const CLIENT_MESSAGE_ID_RE = CLIENT_KEY_RE;
-export const SWITCH_TRACE_RE = /^[0-9a-f]{16,64}$/;
+import { guestOf, guestStreamMs } from "./request";
+import {
+  readableBy,
+  requireActReach,
+  requireMessagesAll,
+  spawnPermissions,
+  traceDelete,
+  traceMove,
+} from "./permission_checks";
+import type { PermissionRecord, PermissionSets } from "../permissions";
+import type { ApiReply, QueuedAction } from "../shared/api/index";
+import type { MoveResult } from "../agents/agent_tree";
+import {
+  HttpError,
+  jsonResponse,
+  sendReply,
+  type ApiResult,
+  type Exchange,
+  type Router,
+} from "./router";
+const SWITCH_TRACE_RE = /^[0-9a-f]{16,64}$/;
 /** config._TEMP_ID_RE. */
 export const TEMP_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
-const SERVICE_CREATE_FIELDS = new Set(["title", "external_key"]);
-/** Seconds a service create waits for a slot before 429. */
-export const SERVICE_CREATE_WAIT_SECONDS = 5;
-
 type Rec = Record<string, unknown>;
-type Status<T> = readonly [number, T];
+type SpawnKey = Pick<ApiKey, "id" | "name" | "scope">;
+export type AdmitSpawn = (
+  ex: Exchange,
+  body: Rec,
+  key?: SpawnKey | null,
+) => Promise<{ id: string; permissions: string; narrowed: string[] | null }>;
 
-/** asyncio.Semaphore with `wait_for(acquire(), timeout)`. */
-export class CreateSlots {
-  private waiters: (() => void)[] = [];
-  constructor(private free = SERVICE_CREATE_MAX_ACTIVE) {}
-  /** True once a slot is held; false when `timeoutMs` passed first. */
-  acquire(timeoutMs: number): Promise<boolean> {
-    if (this.free > 0 && !this.waiters.length) {
-      this.free -= 1;
-      return Promise.resolve(true);
-    }
-    return new Promise((resolve) => {
-      const grant = () => {
-        clearTimeout(timer);
-        resolve(true);
-      };
-      const timer = setTimeout(() => {
-        this.waiters = this.waiters.filter((item) => item !== grant);
-        resolve(false);
-      }, timeoutMs);
-      this.waiters.push(grant);
-    });
-  }
-  release(): void {
-    const next = this.waiters.shift();
-    if (next) next();
-    else this.free += 1;
-  }
-  get available(): number {
-    return this.free;
-  }
+// Spec: the store and live overlay always set these keys (#4019); naming each
+// one makes the compiler check ConversationRead's required fields here.
+function conversationRead(record: Rec): ConversationRead {
+  return {
+    ...record,
+    id: record.id as string,
+    github_repo_url: record.github_repo_url as string | null,
+    muted: record.muted as boolean,
+    pinned: record.pinned as boolean,
+    safety_off: record.safety_off as boolean,
+    safety_off_active: record.safety_off_active as boolean,
+    status: record.status as string,
+    restart_parked: record.restart_parked as boolean,
+    msg_count: record.msg_count as number,
+    shells: record.shells as Rec,
+    pending_actions: record.pending_actions as string[],
+    message_log_generation: record.message_log_generation as number,
+    active_run: record.active_run as string | null,
+  };
 }
+type Status<T> = readonly [number, T];
 
 export interface ConversationsRoutesDeps {
   /** 503 `service_storage_unavailable` + Retry-After: 2 until action-ready. */
   requireActionReady(): void;
-  readonly serviceCreateSlots: CreateSlots;
   readonly notifications?: { addViewer(cid: string): () => void };
   readonly log: RuntimeLogger;
   /** Monotonic milliseconds. */
   monotonicMs(): number;
+  /** Whether an environment with this label exists (the local one included). */
+  environmentExists?(label: string): boolean;
+  /** Where an agent without a parent or environment runs; absent: the local one. */
+  defaultEnvironment?(): string;
   readonly store: {
-    load(cid: string, options?: { withPending?: boolean }): Rec | null;
-    metadataSnapshot(cid: string): Rec | null;
-    /** Copies of the live descendant conversations, parents first. */
-    subtree(cid: string): Rec[];
-    save(conv: Rec): Promise<unknown>;
+    convRowExists(cid: string): boolean;
+    load(
+      cid: string,
+      options?: { withPending?: boolean; fields?: readonly string[] },
+    ): Rec | null;
+    metadataSnapshot(cid: string, fields?: readonly string[]): Rec | null;
+    markViewed(cid: string): Promise<() => void>;
+    setUnread(cid: string, unread: boolean): Promise<boolean>;
     effectiveWorkdir(conv: Rec): string;
-    lookupExternalKey(principal: string, key: string): Promise<Rec | null>;
-    serviceOwnedConversationCount(principal: string): Promise<number>;
-    bindServiceConversation(principal: string, cid: string): Promise<void>;
-    bindExternalKey(principal: string, key: string, cid: string): Promise<void>;
-    rollbackServiceConversation(conv: Rec): Promise<void>;
+    toolCwd(conv: Rec): string;
   };
-  /** mutation_guard.mutate_external_storage (the lifecycle lease). */
-  mutateExternalStorage<T>(
-    work: () => Promise<T>,
-    rollback?: () => Promise<void>,
-  ): Promise<T>;
   readonly delivery: {
     deliver(
       cid: string,
       content: string,
       options: {
-        start?: boolean;
+        requestLegacyRun?: boolean;
         source?: string;
         sender?: string | null;
         senderTitle?: string | null;
@@ -147,11 +146,6 @@ export interface ConversationsRoutesDeps {
   };
   readonly reads: {
     readConversationMetadata(cid: string): Rec | null | Promise<Rec | null>;
-    readCompletedReplies(
-      cid: string,
-      cursor: string | null,
-      options: { wait?: unknown },
-    ): Promise<Rec | null>;
     readViewWindow(
       cid: string,
       options: {
@@ -162,7 +156,7 @@ export interface ConversationsRoutesDeps {
         instance: string | null;
         textDeltas: boolean;
       },
-    ): Promise<unknown>;
+    ): Promise<ViewPage>;
     readViewEvents(
       cid: string,
       lastEventId: string | null,
@@ -173,17 +167,25 @@ export interface ConversationsRoutesDeps {
       cursor: string | null,
       limit: unknown,
       generation: number | null,
-    ): Promise<Status<unknown>>;
+    ): Promise<Status<FilePage | null>>;
     composeFilePreview(
       cid: string,
       storage: string,
       attachmentId: string,
       offset: number | null,
-    ): Promise<Status<unknown>>;
-    readTurnPrompt(cid: string, offset: number): Promise<unknown>;
-    readThinkingText(cid: string, offset: number): Promise<unknown>;
+    ): Promise<Status<TextSnippet | null>>;
+    readTurnPrompt(cid: string, offset: number): Promise<TurnPrompt | null>;
+    readThinkingText(
+      cid: string,
+      offset: number,
+      liveRow?: string,
+    ): Promise<ThinkingText | null>;
     readContextUsage(cid: string): Promise<unknown>;
-    readBasePrompt(cid: string): Promise<unknown>;
+    readTokenUsage(cid: string): TokenUsage | null;
+    readBasePrompt(
+      cid: string,
+      includeSafetyReview?: boolean,
+    ): Promise<unknown>;
     fileSnapshot(cid: string): { collection: string; owner: string } | null;
   };
   /** attachments.preview.describe; null when the id does not resolve. */
@@ -199,13 +201,12 @@ export interface ConversationsRoutesDeps {
       effort: string | null;
       level: number | null;
       attachmentDraft: string | null;
+      tags?: Tags;
       muted: boolean;
-    }): Promise<Rec>;
-    createOrRejoinServiceConversation(options: {
-      title: string | null;
-      servicePrincipal: string;
-      externalKey: string | null;
-      allowedModels: readonly string[] | null;
+      operatorSelectedModel?: boolean;
+      permissions?: PermissionRecord;
+      /** Absent: the parent's environment, else the local one. */
+      environment?: string;
     }): Promise<Rec>;
     setTakenOver(cid: string, takenOver: boolean): Promise<Rec>;
   };
@@ -220,9 +221,9 @@ export interface ConversationsRoutesDeps {
     recordSpawnIntent(item: unknown): Promise<void>;
     requestReparent(
       cid: string,
-      parent: string,
+      parent: string | null,
       options: { by: string | null },
-    ): Promise<Rec>;
+    ): Promise<MoveResult>;
     requestStop(
       cid: string,
       options: { expectedRun: string | null },
@@ -236,40 +237,53 @@ export interface ConversationsRoutesDeps {
       model: string,
       effort: string | null,
       level: number | null,
+      operatorSelectedModel?: boolean,
     ): Promise<Rec | null>;
   };
   readonly compaction: {
-    requestCompact(cid: string): Promise<unknown>;
-    requestClear(cid: string): Promise<unknown>;
+    requestCompact(cid: string): Promise<QueuedAction | null>;
+    requestClear(cid: string): Promise<QueuedAction | null>;
   };
   readonly nodes: {
     existing(cid: string): { inboxMessages(): readonly Rec[] } | null;
     /** agent_nodes.node: throws KeyError for an unknown conversation. */
     node(cid: string): {
-      setSafety(off: boolean): Promise<[Rec, boolean]>;
-      renameTitle(title: string, order: string): Rec | null;
+      setSafety(off: boolean, onNoticed: () => void): Promise<unknown[]>;
+      /** A safety reply's current state; null once deleted. */
+      safetyState(): Rec | null;
+      renameTitle(
+        title: string,
+        order: string,
+      ): { title: string; superseded: boolean; pending: boolean } | null;
       /** The live PiAgent's status, or null without one. */
       piStatus(): string | null;
     };
   };
   /** node_pi.live_run_id. */
   liveRunId(cid: string): string | null;
-  /** Durable conversations (src/agents/durable/host.ts). */
+  /** Durable conversations (src/agents/durable/host). */
   readonly durable?: {
     owns(conv: Rec | null | undefined): boolean;
     subscribeView?(cid: string, listener: () => void): () => void;
+    /** The conversation's model-step trace, while steps are recorded. */
+    traceInstance?(cid: string): string | undefined;
     stop(cid: string): Promise<boolean>;
-    clear(cid: string): Promise<Rec | null>;
-    compact(cid: string): Promise<Rec | null>;
-    effectiveCwd(cid: string): Promise<string | null>;
-    toolDetails?(cid: string, artifactId: string): Promise<Rec | null>;
+    clear(cid: string): Promise<QueuedAction | null>;
+    compact(cid: string): Promise<QueuedAction | null>;
+    toolDetails?(
+      cid: string,
+      artifactId: string,
+      includeOperatorFailure?: boolean,
+    ): Promise<Rec | null>;
   };
   readonly drafts: {
     recoverTransferredAttachmentDraft(token: unknown): Promise<Rec | null>;
   };
   readonly config: {
     resolveEffortLevel(level: number): [string, string];
+    isFileProviderModel(model: string): boolean;
     readonly piBgShellEnabled: boolean;
+    readonly permissions: PermissionSets;
   };
   readonly agentTools: {
     skillsFor(cid: string): Promise<[unknown[], string] | null>;
@@ -280,81 +294,57 @@ export interface ConversationsRoutesDeps {
     read(cid: string): Promise<Rec | null>;
     observe(cid: string): Promise<void>;
   };
-  /** Starts a background branch PR lookup (agents/conversation_prs.ts). */
-  readonly prs: { refresh(cid: string, reason: string): void };
-  readonly git: {
-    /** agent_temp.workdir_file; throws for an unsafe key. */
-    workdirFile(tempKey: string): string;
-    resolveDiffCwd(
-      stored: string,
-      persisted: string | null,
-      signal?: AbortSignal,
-    ): Promise<[string, string]>;
-    worktreeDiff(
-      cwd: string,
-      base: string | null,
-      source: string,
-      signal?: AbortSignal,
-    ): Promise<unknown>;
-    diffFile(
-      cwd: string,
-      path: string,
-      base: string | null,
-      includeContents: boolean,
-    ): Promise<unknown>;
-    pullRequestDiff(
-      url: string,
-      path: string | null,
-      queue: string,
-    ): Promise<unknown>;
-    diffCandidates(cwd: string): Promise<unknown>;
-    githubRepoUrl(
-      stored: string,
-      workdirFile: string | null,
-    ): Promise<string | null>;
-  };
+  githubRepoUrl(stored: string): Promise<string | null>;
 }
-
-const errorName = (error: unknown) =>
-  error instanceof Error ? error.name : "";
-const isValueError = (error: unknown) => errorName(error) === "ValueError";
-const isInt = (value: unknown): value is number =>
-  typeof value === "number" && Number.isInteger(value);
-const validLevel = (value: unknown): value is number =>
-  isInt(value) && value >= EFFORT_MIN_LEVEL && value <= EFFORT_MAX_LEVEL;
-const codePoints = (text: string) => Array.from(text).length;
-
-/** Conversation bodies strip the UTF-8 BOM even when not parsed as JSON. */
-async function dictBody(ex: Exchange, required: false): Promise<Rec | null>;
-async function dictBody(ex: Exchange, required?: true): Promise<Rec>;
-async function dictBody(ex: Exchange, required = true): Promise<Rec | null> {
-  return jsonObjectBody(ex, required, (bytes) =>
-    new TextDecoder().decode(bytes),
-  );
-}
-
-const noStore = { "cache-control": "no-store" };
-const header = (ex: Exchange, name: string) => ex.request.headers.get(name);
-const queryStr = (ex: Exchange, name: string) => {
-  const value = ex.query[name];
-  return value === null || value === undefined ? null : String(value);
-};
 
 export function registerConversationRoutes(
   router: Router,
   deps: ConversationsRoutesDeps,
-): ReturnType<typeof createMessageSender> {
+): {
+  sendMessage: ReturnType<typeof createMessageSender>;
+  admitSpawn: AdmitSpawn;
+} {
   const { store } = deps;
-
-  const messageIsLiveSteer = (cid: string): boolean => {
-    if (deps.liveRunId(cid) === null) return false;
-    try {
-      const status = deps.nodes.node(cid).piStatus();
-      return status !== null && status !== "interrupting";
-    } catch {
-      return false;
+  const githubRepos = new Map<
+    string,
+    { url: string | null; pending: boolean }
+  >();
+  function githubRepoForRead(
+    cid: string,
+    stored: string,
+    focused: boolean,
+  ): string | null {
+    const key = JSON.stringify([cid, stored]);
+    const entry = githubRepos.get(key) ?? { url: null, pending: false };
+    if (focused && !entry.pending) {
+      githubRepos.delete(key);
+      githubRepos.set(key, entry);
+      if (githubRepos.size > 100)
+        githubRepos.delete(githubRepos.keys().next().value!);
+      entry.pending = true;
+      // The next ordinary read gets the result.
+      void deps
+        .githubRepoUrl(stored)
+        .catch(() => null)
+        .then((url) => {
+          entry.url = url;
+          entry.pending = false;
+        });
     }
+    return entry.url;
+  }
+  const operatorSelectedFileModel = (ex: Exchange, model: unknown): boolean => {
+    const fileModel =
+      typeof model === "string" && deps.config.isFileProviderModel(model);
+    if (fileModel && (!isOperator(ex) || agentMarked(ex)))
+      throw new HttpError(
+        403,
+        "Choose file-defined models through an effort level saved in Settings",
+      );
+    return fileModel;
   };
+
+  const messageIsLiveSteer = createLiveSteerCheck(deps);
 
   const uploadsAvailable = async (cid: string, ids: string[]) => {
     const snap = deps.reads.fileSnapshot(cid);
@@ -378,194 +368,46 @@ export function registerConversationRoutes(
     messageIsLiveSteer,
   );
 
-  const requireServicePrincipal = (ex: Exchange): [string, ServicePolicy] => {
-    const principal = servicePrincipalOf(ex);
-    const policy = serviceRequestPolicy(ex);
-    if (principal === null)
-      throw new HttpError(401, "service authentication required");
-    if (policy === null) throw new HttpError(403, "service policy unavailable");
-    return [principal, policy];
-  };
-
   const agentHeader = (ex: Exchange): string | null => {
     if (typeof ex.state.backend_agent === "string")
       return ex.state.backend_agent;
-    const by = header(ex, "x-recurse-agent");
-    return by !== null && TEMP_ID_RE.test(by) ? by : null;
+    return callerAgent(ex);
   };
 
-  const createServiceConversation = async (
-    principal: string,
-    rawBody: Rec | null,
-    rawPolicy: ServicePolicy,
-  ): Promise<Rec> => {
-    const policy = validateServicePolicy(rawPolicy);
-    if (policy === null) throw new HttpError(403, "service policy unavailable");
-    const body = rawBody ?? {};
-    if (Object.keys(body).some((key) => !SERVICE_CREATE_FIELDS.has(key)))
-      throw new HttpError(422, "unsupported service create field");
-    const title = body.title ?? null;
-    if (
-      title !== null &&
-      (typeof title !== "string" || !pyStrip(title) || codePoints(title) > 200)
-    )
-      throw new HttpError(422, "invalid title");
-    let externalKey: string | null;
-    try {
-      externalKey = validateExternalKey(body.external_key ?? null);
-    } catch (error) {
-      throw new HttpError(422, (error as Error).message);
+  // Compatibility: older tools send `machine`; moved to `environment` here only.
+  const checkEnvironment = (body: Record<string, unknown>): void => {
+    if (body.machine !== undefined) {
+      if (body.environment !== undefined)
+        throw new HttpError(422, "pass environment, not also machine");
+      body.environment = body.machine;
+      delete body.machine;
     }
-    const ownedLimit = policy.quotas?.max_owned_conversations ?? null;
-    const allowedModels = policy.allowed_models;
-    let published: Rec | null = null;
-    const rollbackPublished = async () => {
-      if (published === null) return;
-      try {
-        await store.rollbackServiceConversation(published);
-      } finally {
-        published = null;
-      }
-    };
-    const checkQuota = async () => {
-      if (ownedLimit === null) return;
-      let owned: number;
-      try {
-        owned = await store.serviceOwnedConversationCount(principal);
-      } catch (error) {
-        if (error instanceof ServiceStorageUnavailable)
-          throw new ServiceRefusal("service_storage_unavailable");
-        throw error;
-      }
-      if (owned >= ownedLimit) throw new ServiceRefusal("quota_exceeded");
-    };
-    // Invariant: Leased advisory gate before the phased create: a bound address
-    // returns its conversation and an over-quota principal fails before
-    // anything publishes. Both are rechecked under the bind lease below.
-    const precheck = async (): Promise<Rec | null> => {
-      if (externalKey) {
-        const existing = await store.lookupExternalKey(principal, externalKey);
-        if (existing !== null) return { ...existing, _created: false };
-      }
-      await checkQuota();
-      return null;
-    };
-    // Invariant: Authoritative address resolution under the same lease as the
-    // binds: a key bound mid-flight rejoins its owner instead of conflicting.
-    const bind = async (conv: Rec): Promise<Rec> => {
-      if (externalKey) {
-        const current = await store.lookupExternalKey(principal, externalKey);
-        if (current !== null && current.id !== conv.id) {
-          await rollbackPublished();
-          return { ...current, _created: false };
-        }
-      }
-      await checkQuota();
-      try {
-        await store.bindServiceConversation(principal, String(conv.id));
-        if (externalKey)
-          await store.bindExternalKey(principal, externalKey, String(conv.id));
-      } catch (error) {
-        if (!(error instanceof ExternalKeyConflict) || !externalKey)
-          throw error;
-        // Invariant: Lost the bind race after the lookup: rejoin the winner, or
-        // fail closed on a dangling leaf.
-        const current = await store.lookupExternalKey(principal, externalKey);
-        if (current === null) throw error;
-        await rollbackPublished();
-        return { ...current, _created: false };
-      }
-      return conv;
-    };
-    const storage = async <T>(work: () => Promise<T>): Promise<T> => {
-      try {
-        return await work();
-      } catch (error) {
-        if (isOsError(error))
-          throw new ServiceRefusal("service_storage_unavailable");
-        throw error;
-      }
-    };
+    const environment = body.environment;
     if (
-      !(await deps.serviceCreateSlots.acquire(
-        SERVICE_CREATE_WAIT_SECONDS * 1000,
-      ))
+      environment !== undefined &&
+      (typeof environment !== "string" ||
+        !(deps.environmentExists?.(environment) ?? environment === "local"))
     )
-      throw new HttpError(429, "service create is busy");
-    let conv: Rec;
-    try {
-      const existing = await storage(() =>
-        deps.mutateExternalStorage(precheck),
-      );
-      if (existing !== null) conv = existing;
-      else {
-        // Invariant: Service threads are isolated top-level rows: a
-        // caller-selected parent would be an IDOR path.
-        conv = await storage(() =>
-          deps.create.createOrRejoinServiceConversation({
-            title: title as string | null,
-            servicePrincipal: principal,
-            externalKey,
-            allowedModels: allowedModels ?? null,
-          }),
+      throw new HttpError(422, `unknown environment: ${String(environment)}`);
+  };
+
+  router.api(
+    "POST /api/conversations",
+    async (ex) => {
+      // Invariant: agents create through /spawn, where their set narrows the child's.
+      if (callerAgent(ex) !== null)
+        throw new HttpError(
+          403,
+          "agents create agents with tools/subagent.ts create",
         );
-        if (conv._external_key_created !== false) {
-          published = conv;
-          const fresh = conv;
-          conv = await storage(() =>
-            deps.mutateExternalStorage(() => bind(fresh), rollbackPublished),
-          );
-        } else conv = { ...conv, _created: false };
-      }
-    } catch (error) {
-      if (error instanceof ExternalKeyConflict)
-        throw new HttpError(409, error.message);
-      if (error instanceof TreeLifecycleBusy)
-        throw new HttpError(429, "service create is busy");
-      if (error instanceof ServiceRefusal || isValueError(error)) {
-        const text = (error as Error).message;
-        if (text === "model_not_allowed")
-          throw new HttpError(403, "model_not_allowed");
-        if (text === "quota_exceeded")
-          throw new HttpError(429, "max_owned_conversations exceeded");
-        if (text === "service_storage_unavailable")
-          throw new HttpError(503, "service_storage_unavailable");
-        throw new HttpError(422, "service conversation creation rejected");
-      }
-      throw error;
-    } finally {
-      deps.serviceCreateSlots.release();
-    }
-    return {
-      id: conv.id,
-      status: conv.status,
-      title: conv.title ?? null,
-      created: conv._created !== false,
-    };
-  };
-
-  router.post(
-    "/api/service/conversations",
-    async (ex) => {
-      // Invariant: FastAPI validates the body before the handler runs.
-      const body = await dictBody(ex, false);
-      const [principal, policy] = requireServicePrincipal(ex);
-      return jsonResponse(
-        await createServiceConversation(principal, body, policy),
-      );
-    },
-    { longRunning: true },
-  );
-
-  router.post(
-    "/api/conversations",
-    async (ex) => {
       const body = (await dictBody(ex, false)) ?? {};
+      const operatorSelectedModel = operatorSelectedFileModel(ex, body.model);
       if (["fork_of", "sibling_of", "context"].some((key) => key in body))
         throw new HttpError(
           422,
           "fork and sibling agent creation are no longer supported",
         );
+      const tags = creationTags(ex, body.tags);
       const muted = body.muted ?? false;
       if (typeof muted !== "boolean")
         throw new HttpError(422, "muted must be a boolean");
@@ -579,26 +421,35 @@ export function registerConversationRoutes(
           const node = deps.nodes.existing(String(recovered.id));
           const inbox = node !== null ? node.inboxMessages() : [];
           recovered.pending = inbox.map((message) => stripPendingKeys(message));
-          return jsonResponse(recovered);
+          return recovered as ApiReply<"POST /api/conversations">;
         }
       }
       const parent = body.parent ?? null;
-      if (parent !== null && !pyTruthy(store.load(parent as string)))
+      if (parent !== null && !store.convRowExists(parent as string))
         throw new HttpError(404, "parent agent not found");
       const level = body.level ?? null;
-      if (level !== null && !validLevel(level))
-        throw new HttpError(422, "level must be 1-5");
+      if (level !== null && !isEffortLevel(level))
+        throw new HttpError(422, `level must be ${EFFORT_LEVEL_RANGE}`);
+      checkEnvironment(body);
+      const permissions = await operatorPermissions(
+        deps.config.permissions,
+        body.permissions,
+      );
       try {
-        return jsonResponse(
-          await deps.create.create({
-            parent: parent as string | null,
-            model: (body.model ?? null) as string | null,
-            effort: (body.effort ?? null) as string | null,
-            level,
-            attachmentDraft: (draft ?? null) as string | null,
-            muted,
+        return (await deps.create.create({
+          ...(permissions && { permissions }),
+          parent: parent as string | null,
+          model: (body.model ?? null) as string | null,
+          effort: (body.effort ?? null) as string | null,
+          level,
+          attachmentDraft: (draft ?? null) as string | null,
+          tags,
+          muted,
+          operatorSelectedModel,
+          ...(typeof body.environment === "string" && {
+            environment: body.environment,
           }),
-        );
+        })) as ApiReply<"POST /api/conversations">;
       } catch (error) {
         if (error instanceof TreeLifecycleBusy)
           throw new HttpError(
@@ -613,8 +464,18 @@ export function registerConversationRoutes(
     { longRunning: true },
   );
 
-  router.post("/api/conversations/spawn", async (ex) => {
-    const body = (await dictBody(ex, false)) ?? {};
+  // Validate one spawn body, narrow its set and park its intent. An API key's
+  // root bounds the set, its name stamps the first prompt and its scope is
+  // re-checked under the create lease; only `apiKey` sets the body's api_key.
+  const admitSpawn = async (
+    ex: Exchange,
+    body: Record<string, unknown>,
+    apiKey: SpawnKey | null = null,
+  ) => {
+    delete body.api_key;
+    const operatorSelectedModel = operatorSelectedFileModel(ex, body.model);
+    delete body.operator_selected_model;
+    if (operatorSelectedModel) body.operator_selected_model = true;
     const cid = body.id;
     if (typeof cid !== "string" || !TEMP_ID_RE.test(cid))
       throw new HttpError(422, "a valid agent id is required");
@@ -624,12 +485,16 @@ export function registerConversationRoutes(
       (typeof parent !== "string" || !TEMP_ID_RE.test(parent))
     )
       throw new HttpError(422, "parent must be an agent id");
+    if (parent !== null)
+      requireActReach(ex, parent, (id) =>
+        store.load(id, { withPending: false }),
+      );
     const prompt = body.prompt ?? null;
     if (prompt !== null && typeof prompt !== "string")
       throw new HttpError(422, "prompt must be text");
     const effort = body.effort ?? null;
-    if (effort !== null && !validLevel(effort))
-      throw new HttpError(422, "effort must be 1-5");
+    if (effort !== null && !isEffortLevel(effort))
+      throw new HttpError(422, `effort must be ${EFFORT_LEVEL_RANGE}`);
     if (Object.keys(body).some((key) => key.startsWith("safety")))
       throw new HttpError(422, "spawn cannot change safety review");
     if (body.backend !== undefined)
@@ -637,12 +502,27 @@ export function registerConversationRoutes(
 
     if (body.taken_over !== undefined && typeof body.taken_over !== "boolean")
       throw new HttpError(422, "taken_over must be a boolean");
+    checkEnvironment(body);
+    const granted = await spawnPermissions(
+      ex,
+      body,
+      deps.config.permissions,
+      (id) => store.load(id, { withPending: false }),
+      deps.defaultEnvironment?.() ?? "local",
+      apiKey?.scope.agents ?? null,
+    );
     body.remote_sender = ex.state.backend_agent ?? null;
+    if (apiKey) body.api_key = apiKey;
     const item = deps.tree.parkSpawnIntent(cid, body);
     deps.lifecycle.launchMaintenanceJob(`spawn-record-${cid}`, () =>
       deps.tree.recordSpawnIntent(item),
     );
-    return jsonResponse({ ok: true, id: cid, queued: true });
+    return { id: cid, ...granted };
+  };
+
+  router.post("/api/conversations/spawn", async (ex) => {
+    const granted = await admitSpawn(ex, (await dictBody(ex, false)) ?? {});
+    return jsonResponse({ ok: true, queued: true, ...granted });
   });
 
   router.get("/api/conversations/{cid}/spawn-outcome", async (ex) => {
@@ -662,8 +542,8 @@ export function registerConversationRoutes(
     });
   });
 
-  router.get(
-    "/api/conversations/{cid}",
+  router.api(
+    "GET /api/conversations/{cid}",
     async (ex) => {
       const cid = ex.params.cid!;
       const focused = ex.query.focused === true;
@@ -714,9 +594,15 @@ export function registerConversationRoutes(
         });
       };
       const storageStarted = deps.monotonicMs();
+      const readable = readableBy(ex, (id) =>
+        store.load(id, { withPending: false }),
+      );
       let conv: Rec | null;
       try {
-        conv = await deps.reads.readConversationMetadata(cid);
+        conv =
+          readable && !readable(cid)
+            ? null
+            : await deps.reads.readConversationMetadata(cid);
       } catch (error) {
         finish("failure");
         throw error;
@@ -731,11 +617,10 @@ export function registerConversationRoutes(
       delete record.run_state_clock;
       record.github_repo_url = null;
       try {
-        record.github_repo_url = await deps.git.githubRepoUrl(
-          store.effectiveWorkdir(record),
-          typeof record.tmp_key === "string"
-            ? deps.git.workdirFile(record.tmp_key)
-            : null,
+        record.github_repo_url = githubRepoForRead(
+          cid,
+          store.toolCwd(record),
+          focused,
         );
       } catch {}
 
@@ -776,7 +661,10 @@ export function registerConversationRoutes(
         extra["x-recurse-switch-trace"] = traceId;
         finish(200, storageMs, shellMs);
       }
-      return conditionalJson(ex.request, record, { extraHeaders: extra });
+      const reply = conversationRead(record);
+      return sendReply(ex, reply, (data) =>
+        conditionalJson(ex.request, data, { extraHeaders: extra }),
+      );
     },
     {
       query: {
@@ -785,56 +673,16 @@ export function registerConversationRoutes(
     },
   );
 
-  router.get(
-    "/api/service/conversations/{cid}/replies",
-    async (ex) => {
-      // Invariant: Service-owned completed turns with an at-least-once cursor;
-      // the read never records delivery.
-      requireServicePrincipal(ex);
-      const cid = ex.params.cid!;
-      if (!serviceOwnsRequest(ex, cid))
-        throw new HttpError(404, "conversation not found");
-      let page: Rec | null;
-      try {
-        page = await deps.reads.readCompletedReplies(
-          cid,
-          queryStr(ex, "after"),
-          {
-            wait: ex.query.wait,
-          },
-        );
-      } catch (error) {
-        if (error instanceof CompletedReplyCursorExpired)
-          return jsonResponse(
-            { error: { code: "cursor_expired", message: error.message } },
-            410,
-            noStore,
-          );
-        if (error instanceof CompletedReplyStorageUnavailable)
-          throw new HttpError(503, "reply storage unavailable");
-        if (
-          error instanceof CompletedReplyCursorError ||
-          isValueError(error) ||
-          error instanceof RangeError
-        )
-          throw new HttpError(422, (error as Error).message);
-        throw error;
-      }
-      if (page === null) throw new HttpError(404, "conversation not found");
-      return jsonResponse(page, 200, noStore);
-    },
-    {
-      query: { after: { type: "str" }, wait: { type: "float", default: 0 } },
-      longRunning: true,
-    },
-  );
-
-  const readToolDetail = async (ex: Exchange): Promise<Rec> => {
+  const readToolDetail = async (
+    ex: Exchange,
+    includeOperatorFailure = false,
+  ): Promise<Rec> => {
     const cid = ex.params.cid!;
     if (!deps.durable?.owns(store.load(cid))) throw new HttpError(404);
     const artifact = await deps.durable.toolDetails?.(
       cid,
       ex.params.artifact_id!,
+      includeOperatorFailure,
     );
     if (!artifact) throw new HttpError(404);
     return artifact;
@@ -843,12 +691,20 @@ export function registerConversationRoutes(
     [artifact.input, artifact.latest_update, artifact.result].filter(
       (event) => event != null,
     );
-  router.get(
-    "/api/conversations/{cid}/tool-details/{artifact_id}",
-    async (ex) => jsonResponse(await readToolDetail(ex), 200, noStore),
+  router.api(
+    "GET /api/conversations/{cid}/tool-details/{artifact_id}",
+    async (ex) =>
+      sendReply(
+        ex,
+        await readToolDetail(
+          ex,
+          isOperator(ex, { allowBackendKey: true }) && !agentMarked(ex),
+        ),
+        (data) => jsonResponse(data, 200, noStore),
+      ),
   );
-  router.get(
-    "/api/conversations/{cid}/tool-details/{artifact_id}/raw",
+  router.raw(
+    "GET /api/conversations/{cid}/tool-details/{artifact_id}/raw",
     async (ex) => {
       const artifact = await readToolDetail(ex);
       return new Response(
@@ -866,8 +722,8 @@ export function registerConversationRoutes(
     },
   );
 
-  router.get(
-    "/api/conversations/{cid}/skills",
+  router.api(
+    "GET /api/conversations/{cid}/skills",
     async (ex) => {
       let result: [unknown[], string] | null;
       try {
@@ -877,70 +733,82 @@ export function registerConversationRoutes(
       }
       if (result === null) throw new HttpError(404);
       const [skills, context] = result;
-      const canonical = pySortedJson({ context, skills });
-      const etag = `"${createHash("sha256").update(canonical).digest("hex")}"`;
-      const headers = {
-        "cache-control": "private, no-cache",
-        etag,
-        "x-recurse-skill-context": context,
-      };
-      if (header(ex, "if-none-match") === etag)
-        return new Response(null, { status: 304, headers });
-      return jsonResponse({ skills, context }, 200, headers);
+      return sendReply(ex, { skills, context }, (data) =>
+        conditionalJson(ex.request, data, {
+          extraHeaders: { "x-recurse-skill-context": context },
+        }),
+      );
     },
     { longRunning: true },
   );
 
-  router.get("/api/conversations/{cid}/context-usage", async (ex) => {
+  router.api("GET /api/conversations/{cid}/context-usage", async (ex) => {
     const view = await deps.reads.readContextUsage(ex.params.cid!);
     if (view == null) throw new HttpError(404);
-    return conditionalJson(ex.request, view);
+    return sendReply(ex, view, (data) => conditionalJson(ex.request, data));
   });
 
-  router.get("/api/conversations/{cid}/prompt", async (ex) => {
-    const view = await deps.reads.readBasePrompt(ex.params.cid!);
+  router.api("GET /api/conversations/{cid}/token-usage", async (ex) => {
+    const view = deps.reads.readTokenUsage(ex.params.cid!);
     if (view == null) throw new HttpError(404);
-    return jsonResponse(view);
+    return view;
   });
 
-  router.get(
-    "/api/conversations/{cid}/turn-prompt",
+  router.api("GET /api/conversations/{cid}/prompt", async (ex) => {
+    const view = await deps.reads.readBasePrompt(
+      ex.params.cid!,
+      isOperator(ex, { allowBackendKey: true }) && !agentMarked(ex),
+    );
+    if (view == null) throw new HttpError(404);
+    return view;
+  });
+
+  router.api(
+    "GET /api/conversations/{cid}/turn-prompt",
     async (ex) => {
       const view = await deps.reads.readTurnPrompt(
         ex.params.cid!,
         ex.query.offset as number,
       );
       if (view == null) throw new HttpError(404);
-      return jsonResponse(view, 200, noStore);
+      return sendReply(ex, view, (data) => jsonResponse(data, 200, noStore));
     },
     { query: { offset: { type: "int", required: true } } },
   );
 
-  router.get(
-    "/api/conversations/{cid}/thinking",
+  router.api(
+    "GET /api/conversations/{cid}/thinking",
     async (ex) => {
       const view = await deps.reads.readThinkingText(
         ex.params.cid!,
         ex.query.offset as number,
+        typeof ex.query.live_row === "string" ? ex.query.live_row : undefined,
       );
       if (view == null) throw new HttpError(404);
-      return jsonResponse(view, 200, noStore);
+      return sendReply(ex, view, (data) => jsonResponse(data, 200, noStore));
     },
-    { query: { offset: { type: "int", required: true } } },
+    {
+      query: {
+        offset: { type: "int", required: true },
+        live_row: { type: "str" },
+      },
+    },
   );
 
-  router.post("/api/conversations/{cid}/model", async (ex) => {
+  router.api("POST /api/conversations/{cid}/model", async (ex) => {
     // Invariant: Record the next model/effort choice; the next admitted message
     // consumes it and a running turn keeps its launched model.
     const cid = ex.params.cid!;
-    if (typeof store.load(cid)?.side_of === "string")
+    if (typeof store.metadataSnapshot(cid, ["side_of"])?.side_of === "string")
       throw new HttpError(409, "a side conversation uses its parent's model");
     const body = await dictBody(ex);
+    const operatorSelectedModel = operatorSelectedFileModel(ex, body.model);
     const level = body.level ?? null;
     let model = body.model ?? null;
     let effort = body.effort ?? null;
     if (level !== null) {
-      if (!validLevel(level)) throw new HttpError(422, "level must be 1-5");
+      if (!isEffortLevel(level))
+        throw new HttpError(422, `level must be ${EFFORT_LEVEL_RANGE}`);
       if (model === null) {
         let reasoning: string;
         try {
@@ -957,149 +825,195 @@ export function registerConversationRoutes(
       throw new HttpError(422, "model required");
     if (effort !== null && (typeof effort !== "string" || !effort))
       throw new HttpError(422, "effort must be a non-empty string");
-    const conv = store.load(cid);
-    if (!pyTruthy(conv)) throw new HttpError(404, "conversation not found");
+    const conv = store.load(cid, { withPending: false, fields: ["backend"] });
+    if (conv === null) throw new HttpError(404, "conversation not found");
     const applied = await deps.configActions.requestModelChange(
       cid,
       model,
       effort as string | null,
       level as number | null,
+      operatorSelectedModel,
     );
     if (applied === null) throw new HttpError(409, "unknown model");
-    return jsonResponse({
+    return {
       id: cid,
       model: applied.model,
       effort: applied.effort,
       level: applied.level,
       pending_model: applied.pending_model,
-      backend: conv!.backend,
-    });
+      backend: conv.backend,
+    };
   });
 
-  router.post("/api/conversations/{cid}/safety", async (ex) => {
+  router.api("POST /api/conversations/{cid}/safety", async (ex) => {
     // Invariant: Durable commits the per-action review state before queuing its
-    // notice; the next tool call follows the operator's setting.
+    // notice; the next tool call follows the operator's setting. Refused until
+    // startup has migrated the records it rewrites.
+    deps.requireActionReady();
     const cid = ex.params.cid!;
     const body = await dictBody(ex);
     const off = body.off;
     if (typeof off !== "boolean")
       throw new HttpError(422, "off must be a boolean");
-    if (!pyTruthy(store.load(cid))) throw new HttpError(404);
+    if (!store.convRowExists(cid)) throw new HttpError(404);
+    const safety = (conv: Rec) => ({
+      id: cid,
+      safety_off: pyTruthy(conv.safety_off),
+      safety_off_active: pyTruthy(conv.safety_off_active),
+      safety_rev: typeof conv.safety_rev === "number" ? conv.safety_rev : null,
+    });
     let conv: Rec;
-    let submitted: boolean;
     try {
-      [conv, submitted] = await deps.nodes.node(cid).setSafety(off);
+      // Invariant: The reply does not wait for the notice; its run starts
+      // once the notice is admitted.
+      [conv] = (await deps.nodes
+        .node(cid)
+        .setSafety(off, () => deps.delivery.requestRun(cid))) as [Rec];
     } catch (error) {
+      if (errorName(error) === "KeyError")
+        throw new HttpError(404, "conversation not found");
+      if (!isValueError(error)) throw error;
+      // Invariant: A refused request still reports the current state, so the
+      // browser shows the server's state rather than its previous one.
+      const current = store.load(cid)
+        ? deps.nodes.node(cid).safetyState()
+        : null;
+      if (!current) throw new HttpError(409, (error as Error).message);
+      return sendReply(
+        ex,
+        { error: (error as Error).message, ...safety(current) },
+        (data) => jsonResponse(data, 409),
+      );
+    }
+    return safety(conv);
+  });
+
+  router.api("POST /api/conversations/{cid}/rename", async (ex) => {
+    const cid = ex.params.cid!;
+    const body = await dictBody(ex);
+    if (!store.convRowExists(cid)) throw new HttpError(404);
+    const cleaned = cleanTitle(body.title ?? "");
+    if (!cleaned) throw new HttpError(422, "title required");
+    const order = cleanTitleOrder(body.title_order);
+    const applied = deps.nodes.node(cid).renameTitle(cleaned, order);
+    if (applied === null) {
+      if (!store.convRowExists(cid)) throw new HttpError(404);
+      throw new HttpError(422, "title required");
+    }
+    return { id: cid, ...applied };
+  });
+
+  router.api("POST /api/conversations/{cid}/take-over", async (ex) => {
+    if (agentMarked(ex))
+      throw new HttpError(403, "only the operator can change Take over");
+    const cid = ex.params.cid!;
+    const body = await dictBody(ex);
+    const takenOver = body.taken_over;
+    if (typeof takenOver !== "boolean")
+      throw new HttpError(422, "taken_over must be a boolean");
+    let conv: Rec;
+    try {
+      conv = await deps.create.setTakenOver(cid, takenOver);
+    } catch (error) {
+      if (error instanceof TreeLifecycleBusy)
+        throw new HttpError(
+          503,
+          "Take-over change is busy. Try again shortly.",
+        );
       if (errorName(error) === "KeyError")
         throw new HttpError(404, "conversation not found");
       if (isValueError(error))
         throw new HttpError(409, (error as Error).message);
       throw error;
     }
-    if (submitted) deps.delivery.requestRun(cid);
-    return jsonResponse({
-      id: conv.id,
-      safety_off: pyTruthy(conv.safety_off),
-      safety_off_active: pyTruthy(conv.safety_off_active),
-    });
+    return { id: cid, taken_over: pyTruthy(conv.taken_over) };
   });
 
-  router.post("/api/conversations/{cid}/rename", async (ex) => {
-    const cid = ex.params.cid!;
-    const body = await dictBody(ex);
-    if (!pyTruthy(store.load(cid))) throw new HttpError(404);
-    const cleaned = cleanTitle(body.title ?? "");
-    if (!cleaned) throw new HttpError(422, "title required");
-    const order = cleanTitleOrder(body.title_order);
-    const applied = deps.nodes.node(cid).renameTitle(cleaned, order);
-    if (applied === null) {
-      if (!pyTruthy(store.load(cid))) throw new HttpError(404);
-      throw new HttpError(422, "title required");
-    }
-    return jsonResponse({ id: cid, ...applied });
+  router.api("POST /api/conversations/{cid}/unread", async (ex) => {
+    if (!isOperator(ex, { allowBackendKey: true }) || agentMarked(ex))
+      throw new HttpError(403, "only the operator can change unread state");
+    deps.requireActionReady();
+    const { unread } = await dictBody(ex);
+    if (typeof unread !== "boolean")
+      throw new HttpError(422, "unread must be a boolean");
+    if (!(await store.setUnread(ex.params.cid!, unread)))
+      throw new HttpError(404);
+    return { unread };
   });
 
-  // Spec: `/pin` with `{pinned}` is the name before the `taken_over` rename,
-  // kept for one release so tabs opened before a deploy keep working.
-  for (const [route, key] of [
-    ["take-over", "taken_over"],
-    ["pin", "pinned"],
-  ] as const)
-    router.post(`/api/conversations/{cid}/${route}`, async (ex) => {
-      if (agentMarked(ex))
-        throw new HttpError(403, "only the operator can change Take over");
-      const cid = ex.params.cid!;
-      const body = await dictBody(ex);
-      const takenOver = body[key];
-      if (typeof takenOver !== "boolean")
-        throw new HttpError(422, `${key} must be a boolean`);
-      let conv: Rec;
-      try {
-        conv = await deps.create.setTakenOver(cid, takenOver);
-      } catch (error) {
-        if (error instanceof TreeLifecycleBusy)
-          throw new HttpError(
-            503,
-            "Take-over change is busy. Try again shortly.",
-          );
-        if (errorName(error) === "KeyError")
-          throw new HttpError(404, "conversation not found");
-        throw error;
-      }
-      return jsonResponse({ id: cid, [key]: pyTruthy(conv.taken_over) });
-    });
+  const actLoad = (id: string) => store.load(id, { withPending: false });
+  router.api("POST /api/conversations/{cid}/compact", async (ex) => {
+    requireActReach(ex, ex.params.cid!, actLoad);
+    return await compactConversation(deps, ex.params.cid!);
+  });
 
-  router.post("/api/conversations/{cid}/compact", async (ex) =>
-    jsonResponse(await compactConversation(deps, ex.params.cid!)),
-  );
-
-  router.post("/api/conversations/{cid}/clear", async (ex) => {
+  router.api("POST /api/conversations/{cid}/clear", async (ex) => {
     const cid = ex.params.cid!;
-    const conv = store.load(cid);
-    if (!pyTruthy(conv)) throw new HttpError(404);
+    requireActReach(ex, cid, actLoad);
+    const conv = store.metadataSnapshot(cid, ["backend"]);
+    if (conv === null) throw new HttpError(404);
     const applied = deps.durable?.owns(conv)
       ? await deps.durable.clear(cid)
       : await deps.compaction.requestClear(cid);
     if (applied == null) throw new HttpError(404);
-    return jsonResponse(applied);
+    return applied;
   });
 
-  router.post("/api/conversations/{cid}/reparent", async (ex) => {
+  router.api("POST /api/conversations/{cid}/reparent", async (ex) => {
     const cid = ex.params.cid!;
     const body = await dictBody(ex);
-    if (!pyTruthy(store.load(cid))) throw new HttpError(404);
+    requireMessagesAll(
+      ex,
+      (id) => store.load(id, { withPending: false }),
+      "moving agents",
+    );
+    if (!store.convRowExists(cid)) throw new HttpError(404);
     const parent = body.parent;
-    if (typeof parent !== "string" || !parent)
-      throw new HttpError(422, "parent must be an agent id");
-    const result = await deps.tree.requestReparent(cid, parent, {
-      by: agentHeader(ex),
-    });
-    if (!pyTruthy(result.ok))
-      throw new HttpError(
-        409,
-        "error" in result ? (result.error ?? undefined) : "invalid move",
+    if (parent !== null && (typeof parent !== "string" || !parent))
+      throw new HttpError(422, "parent must be an agent id or null");
+    let result: MoveResult;
+    try {
+      result = await deps.tree.requestReparent(cid, parent, {
+        by: agentHeader(ex),
+      });
+    } catch (error) {
+      if (error instanceof TreeLifecycleBusy)
+        throw new HttpError(503, "Agent move is busy. Try again shortly.");
+      throw error;
+    }
+    if (!result.ok) throw new HttpError(409, result.error ?? undefined);
+    if (result.moved === true)
+      traceMove(
+        ex,
+        (id) => store.load(id, { withPending: false }),
+        cid,
+        parent as string | null,
       );
-    return jsonResponse(result);
+    return result;
   });
 
-  router.get(
-    "/api/conversations/{cid}/view",
+  router.api(
+    "GET /api/conversations/{cid}/view",
     async (ex) => {
       // Invariant: One immutable window over resident Pi history. Before the
       // startup replay a missing record reads as loading (503), never as
       // deleted.
       deps.requireActionReady();
       const cid = ex.params.cid!;
-      if (!pyTruthy(store.metadataSnapshot(cid))) throw new HttpError(404);
-      const window = await deps.reads.readViewWindow(cid, {
-        after: queryStr(ex, "after"),
-        before: queryStr(ex, "before"),
-        limit: ex.query.limit as number,
-        since: (ex.query.since ?? null) as number | null,
-        instance: queryStr(ex, "instance"),
-        textDeltas: ex.query.text_deltas === true,
-      });
-      return conditionalJson(ex.request, window);
+      if (!store.convRowExists(cid)) throw new HttpError(404);
+      const window = await deps.reads
+        .readViewWindow(cid, {
+          after: queryStr(ex, "after"),
+          before: queryStr(ex, "before"),
+          limit: ex.query.limit as number,
+          since: (ex.query.since ?? null) as number | null,
+          instance: queryStr(ex, "instance"),
+          textDeltas: ex.query.text_deltas === true,
+        })
+        .catch((error) => {
+          throw damagedStore(error) ?? error;
+        });
+      return sendReply(ex, window, (data) => conditionalJson(ex.request, data));
     },
     {
       query: {
@@ -1113,32 +1027,69 @@ export function registerConversationRoutes(
     },
   );
 
-  router.get(
-    "/api/conversations/{cid}/events",
+  router.raw(
+    "GET /api/conversations/{cid}/events",
     async (ex) => {
       deps.requireActionReady();
       const cid = ex.params.cid!;
-      const conv = store.metadataSnapshot(cid);
+      const conv = store.metadataSnapshot(cid, ["backend"]);
       if (conv === null) throw new HttpError(404);
       const durable = deps.durable;
+      let acknowledgeClose: (() => void) | undefined;
+      // Invariant: a guest never marks the agent viewed or holds back the
+      // operator's notifications, and its stream ends with its link.
+      const guest = guestOf(ex);
+      const viewing = ex.query.viewing === true && guest === null;
       return conversationEvents(
         header(ex, "last-event-id"),
-        (cursor) =>
-          deps.reads.readViewEvents(cid, cursor, ex.query.text_deltas === true),
+        async (cursor) => {
+          if (guest && !(await guest.recheck(cid)))
+            throw new HttpError(401, "share link no longer valid");
+          if (viewing && acknowledgeClose === undefined) {
+            acknowledgeClose = await store.markViewed(cid);
+            modelStep(
+              "ConversationRun",
+              "Serve",
+              durable?.traceInstance?.(cid),
+            );
+          }
+          return deps.reads.readViewEvents(
+            cid,
+            cursor,
+            ex.query.text_deltas === true,
+          );
+        },
         durable?.owns(conv) && durable.subscribeView
           ? (wake) => {
               const unsubscribe = durable.subscribeView!(cid, wake);
-              const stopViewing =
-                ex.query.viewing === true
-                  ? deps.notifications?.addViewer(cid)
-                  : undefined;
+              const stopViewing = viewing
+                ? deps.notifications?.addViewer(cid)
+                : undefined;
               return () => {
                 stopViewing?.();
                 unsubscribe();
+                try {
+                  acknowledgeClose?.();
+                  if (acknowledgeClose)
+                    modelStep(
+                      "ConversationRun",
+                      "Teardown",
+                      durable.traceInstance?.(cid),
+                    );
+                } catch (error) {
+                  logException(
+                    deps.log,
+                    "conversation_view_ack_failed",
+                    error,
+                    { conversation_id: cid, level: WARNING },
+                  );
+                }
               };
             }
           : null,
         ex.request.signal,
+        150,
+        guest ? guestStreamMs(guest) : 0,
       );
     },
     {
@@ -1150,8 +1101,8 @@ export function registerConversationRoutes(
     },
   );
 
-  router.get(
-    "/api/conversations/{cid}/files",
+  router.api(
+    "GET /api/conversations/{cid}/files",
     async (ex) => {
       const [status, value] = await deps.reads.composeFilePage(
         ex.params.cid!,
@@ -1163,7 +1114,7 @@ export function registerConversationRoutes(
         if (status === 400) throw new HttpError(400, "bad files cursor");
         throw new HttpError(status);
       }
-      return jsonResponse(value, 200, noStore);
+      return sendReply(ex, value, (data) => jsonResponse(data, 200, noStore));
     },
     {
       query: {
@@ -1174,8 +1125,8 @@ export function registerConversationRoutes(
     },
   );
 
-  router.get(
-    "/api/conversations/{cid}/files/{storage}/{attachment_id}/preview",
+  router.api(
+    "GET /api/conversations/{cid}/files/{storage}/{attachment_id}/preview",
     async (ex) => {
       const [status, value] = await deps.reads.composeFilePreview(
         ex.params.cid!,
@@ -1188,18 +1139,23 @@ export function registerConversationRoutes(
           throw new HttpError(404, "text preview not available");
         throw new HttpError(status);
       }
-      return jsonResponse(value, 200, {
-        "cache-control": "private, no-store",
-        "x-content-type-options": "nosniff",
-        "content-security-policy": "default-src 'none'; sandbox",
-      });
+      return sendReply(ex, value, (data) =>
+        jsonResponse(data, 200, {
+          "cache-control": "private, no-store",
+          "x-content-type-options": "nosniff",
+          "content-security-policy": "default-src 'none'; sandbox",
+        }),
+      );
     },
     { query: { offset: { type: "int" } } },
   );
 
-  router.delete("/api/conversations/{cid}", async (ex) => {
+  router.api("DELETE /api/conversations/{cid}", async (ex) => {
     // Invariant: Asynchronous intent: record durably and return before any
-    // retire. An agent-requested delete carries its requester.
+    // retire. An agent-requested delete carries its requester; deleting acts
+    // on the agent, so it needs the same reach as a message.
+    requireActReach(ex, ex.params.cid!, actLoad);
+    traceDelete(ex, ex.params.cid!, actLoad);
     let state: Rec;
     try {
       state = await deps.reap.requestReap(ex.params.cid!, agentHeader(ex));
@@ -1209,68 +1165,16 @@ export function registerConversationRoutes(
       if (errorName(error) === "KeyError") throw new HttpError(404);
       throw error;
     }
-    return jsonResponse(state, 202);
+    return sendReply(ex, state, (data) => jsonResponse(data, 202));
   });
 
-  router.post("/api/service/conversations/{cid}/messages", async (ex) => {
-    const cid = ex.params.cid!;
-    const body = await dictBody(ex);
-    const [, policy] = requireServicePrincipal(ex);
-    const ownership = ex.state.service_conversation_ownership;
-    if (
-      !Array.isArray(ownership) ||
-      ownership.length !== 2 ||
-      !ownership.every((value) => typeof value === "string")
-    )
-      throw new HttpError(403, "service ownership unavailable");
-    if (!serviceOwnsRequest(ex, cid))
-      throw new HttpError(404, "conversation not found");
-    const conv = store.load(cid, { withPending: false });
-    if (!pyTruthy(conv)) throw new HttpError(404, "conversation not found");
-    const allowed = policy.allowed_models;
-    if (allowed !== null && !allowed.includes(conv!.model as string))
-      throw new HttpError(403, "model_not_allowed");
-    const active = (conv!.active_turn ?? {}) as Rec;
-    if (pyTruthy(conv!.safety_off) || pyTruthy(active.safety_off))
-      throw new HttpError(403, "service safety review is required");
-    const keys = Object.keys(body);
-    if (keys.length !== 1 || keys[0] !== "content")
-      throw new HttpError(422, "service message accepts only content");
-    const raw = body.content;
-    if (
-      raw !== null &&
-      raw !== undefined &&
-      typeof raw !== "string" &&
-      pyTruthy(raw)
-    )
-      throw new TypeError("service message content must be text");
-    const content = pyTruthy(raw) ? pyStrip(raw as string) : "";
-    if (!content) throw new HttpError(422, "empty message");
-    if (codePoints(content) > SERVICE_MESSAGE_MAX_CHARS)
-      throw new HttpError(413, "message is too large");
-    const steer = messageIsLiveSteer(cid);
-    const messageId = await deps.delivery.deliver(cid, content, {
-      start: false,
-      origin: "service",
-    });
-    if (messageId === null) throw new HttpError(404, "conversation not found");
-    deps.delivery.requestRun(cid);
-    const latest = store.load(cid, { withPending: false });
-    return jsonResponse({
-      ok: true,
-      status: (latest ?? conv!).status,
-      message_id: messageId,
-      steer,
-    });
-  });
-
-  router.post("/api/conversations/{cid}/deliver", async (ex) => {
+  router.api("POST /api/conversations/{cid}/deliver", async (ex) => {
     const cid = ex.params.cid!;
     const body = await dictBody(ex);
     let relayed: { sender: string; title: string | null } | null = null;
     if ("relayed_from" in body) {
-      const method = String(ex.state.auth_method);
-      if (!["cookie", "tailscale", "local", "backend-key"].includes(method))
+      const method = String(authMethod(ex));
+      if (!isOperator(ex, { allowBackendKey: true }))
         throw new HttpError(
           403,
           "relayed_from requires an operator session or backend key",
@@ -1319,213 +1223,40 @@ export function registerConversationRoutes(
           422,
           "interrupt needs a message; stop with run_id instead",
         );
-      return deps.deliverStop(cid, body);
+      requireActReach(ex, cid, actLoad);
+      return (await deps.deliverStop(
+        cid,
+        body,
+      )) as ApiResult<"POST /api/conversations/{cid}/deliver">;
     }
-    return jsonResponse(
-      await sendMessage(cid, body, header(ex, "x-recurse-agent"), relayed),
-    );
+    const sent = await sendMessage(cid, body, ex, relayed);
+    if (relayed && typeof ex.state.backend_key_id === "string")
+      modelStep("RemoteRelay", "Accept", ex.state.backend_key_id, {
+        params: { m: body.client_message_id },
+      });
+    return sent;
   });
 
-  router.delete("/api/conversations/{cid}/messages/{mid}", async (ex) => {
+  router.api("DELETE /api/conversations/{cid}/messages/{mid}", async (ex) => {
     const cid = ex.params.cid!;
-    if (!pyTruthy(store.load(cid))) throw new HttpError(404);
+    if (!store.convRowExists(cid)) throw new HttpError(404);
     if (!(await deps.delivery.cancelInboxMessageAsync(cid, ex.params.mid!)))
       throw new HttpError(404, "message not queued");
-    return jsonResponse({ ok: true });
+    return { ok: true };
   });
 
-  router.post("/api/conversations/{cid}/messages/{mid}/retry", async (ex) => {
-    const cid = ex.params.cid!;
-    if (!pyTruthy(store.load(cid))) throw new HttpError(404);
-    if (!(await deps.delivery.retryInboxMessage(cid, ex.params.mid!)))
-      throw new HttpError(404, "message not retryable");
-    return jsonResponse({ ok: true });
-  });
-
-  const diffScope = async (
-    conv: Rec,
-    signal?: AbortSignal,
-  ): Promise<[string, string, string | null]> => {
-    let stored: string;
-    try {
-      stored = store.effectiveWorkdir(conv);
-    } catch {
-      throw new HttpError(404, "unknown workdir");
-    }
-    const [cwd, source] = await timed("diff.scope", async () => {
-      const persisted = deps.durable?.owns(conv)
-        ? await deps.durable.effectiveCwd(String(conv.id))
-        : null;
-      return deps.git.resolveDiffCwd(stored, persisted, signal);
-    });
-    return [cwd, source, cleanBaseRef(conv.diff_base_ref)];
-  };
-
-  const loadOr404 = (cid: string): Rec => {
-    const conv = store.load(cid);
-    if (!pyTruthy(conv)) throw new HttpError(404);
-    return conv!;
-  };
-
-  router.get("/api/conversations/{cid}/prs", async (ex) => {
-    const conv = loadOr404(ex.params.cid!);
-    const cid = String(conv.id);
-    const prs = linkedPrList(conv, store.subtree(cid));
-    // Spec: Opening Changes also refreshes the owners of the newest few PRs.
-    if (queryStr(ex, "refresh") === "1")
-      for (const id of new Set([
-        cid,
-        ...prs.slice(0, 5).map((pr) => pr.agent?.id ?? cid),
-      ]))
-        deps.prs.refresh(id, "changes_pane_open");
-    return jsonResponse({ prs });
-  });
-
-  router.get(
-    "/api/conversations/{cid}/diff",
+  router.api(
+    "POST /api/conversations/{cid}/messages/{mid}/retry",
     async (ex) => {
-      const conv = loadOr404(ex.params.cid!);
-      const pr = queryStr(ex, "pr");
-      if (pr !== null) {
-        if (!prIdentity(pr))
-          throw new HttpError(422, "invalid pull request URL");
-        return jsonResponse(
-          await deps.git.pullRequestDiff(pr, null, ex.params.cid!),
-        );
-      }
-      const base = queryStr(ex, "base");
-      if (base !== null && cleanBaseRef(base) === null)
-        throw new HttpError(422, "invalid base ref");
-      const controller = new AbortController();
-      const abort = () => controller.abort();
-      if (ex.request.signal.aborted) abort();
-      else ex.request.signal.addEventListener("abort", abort, { once: true });
-      const deadline = setTimeout(() => {
-        timingDetail("diff_result", "deadline");
-        abort();
-      }, DIFF_REQUEST_TIMEOUT_MS);
-      const signal = controller.signal;
-      let cwd: string | null = null;
-      let source = "stored";
-      let onAbort!: () => void;
-      const aborted = new Promise<Response>((resolve) => {
-        onAbort = () =>
-          resolve(jsonResponse(unavailableDiff("diff-failed", cwd, source)));
-        if (signal.aborted) onAbort();
-        else signal.addEventListener("abort", onAbort, { once: true });
-      });
-      const work = async () => {
-        const [resolved, resolvedSource, stored] = await diffScope(
-          conv,
-          signal,
-        );
-        cwd = resolved;
-        source = resolvedSource;
-        return jsonResponse(
-          await deps.git.worktreeDiff(cwd, base ?? stored, source, signal),
-        );
-      };
-      try {
-        return await Promise.race([work(), aborted]);
-      } catch {
-        return jsonResponse(unavailableDiff("diff-failed", cwd, source));
-      } finally {
-        clearTimeout(deadline);
-        ex.request.signal.removeEventListener("abort", abort);
-        signal.removeEventListener("abort", onAbort);
-      }
-    },
-    {
-      query: { base: { type: "str" }, pr: { type: "str" } },
-      longRunning: true,
+      const cid = ex.params.cid!;
+      if (!store.convRowExists(cid)) throw new HttpError(404);
+      if (!(await deps.delivery.retryInboxMessage(cid, ex.params.mid!)))
+        throw new HttpError(404, "message not retryable");
+      return { ok: true };
     },
   );
-
-  router.add(["PATCH"], "/api/conversations/{cid}/diff/base", async (ex) => {
-    const cid = ex.params.cid!;
-    const body = await dictBody(ex);
-    const conv = loadOr404(cid);
-    if (!("base" in body)) throw new HttpError(422, "base required");
-    const raw = body.base;
-    if (raw === null || (typeof raw === "string" && !pyStrip(raw)))
-      delete conv.diff_base_ref;
-    else {
-      const ref = cleanBaseRef(raw);
-      if (ref === null) throw new HttpError(422, "invalid base ref");
-      conv.diff_base_ref = ref;
-    }
-    await store.save(conv);
-    return jsonResponse({ id: cid, diff_base_ref: conv.diff_base_ref ?? null });
-  });
-
-  router.get(
-    "/api/conversations/{cid}/diff/files",
-    async (ex) => {
-      const conv = loadOr404(ex.params.cid!);
-      const path = queryStr(ex, "path");
-      if (!path) throw new HttpError(422, "path required");
-      const pr = queryStr(ex, "pr");
-      if (pr !== null) {
-        if (!prIdentity(pr))
-          throw new HttpError(422, "invalid pull request URL");
-        return jsonResponse(
-          await deps.git.pullRequestDiff(pr, path, ex.params.cid!),
-        );
-      }
-      const base = queryStr(ex, "base");
-      if (base !== null && cleanBaseRef(base) === null)
-        throw new HttpError(422, "invalid base ref");
-      const [cwd, , stored] = await diffScope(conv);
-      try {
-        return jsonResponse(
-          await deps.git.diffFile(
-            cwd,
-            path,
-            base ?? stored,
-            ex.query.contents === true,
-          ),
-        );
-      } catch {
-        return jsonResponse({ available: false, reason: "diff-failed", path });
-      }
-    },
-    {
-      query: {
-        path: { type: "str" },
-        pr: { type: "str" },
-        base: { type: "str" },
-        contents: { type: "bool", default: false },
-      },
-      longRunning: true,
-    },
-  );
-
-  router.get(
-    "/api/conversations/{cid}/diff/candidates",
-    async (ex) => {
-      const conv = loadOr404(ex.params.cid!);
-      const [cwd] = await diffScope(conv);
-      try {
-        return jsonResponse(await deps.git.diffCandidates(cwd));
-      } catch {
-        return jsonResponse({ branches: [], commits: [], tags: [] });
-      }
-    },
-    { longRunning: true },
-  );
-  return sendMessage;
+  return { sendMessage, admitSpawn };
 }
-
-/** A named refusal inside a service create. */
-class ServiceRefusal extends Error {
-  override name = "ValueError";
-}
-
-const isOsError = (error: unknown) =>
-  typeof error === "object" &&
-  error !== null &&
-  typeof (error as { code?: unknown }).code === "string" &&
-  /^E[A-Z]+$/.test((error as { code: string }).code);
 
 /** Python float(text) accepts this spelling. */
 function pyFloatText(text: string): boolean {
@@ -1538,15 +1269,30 @@ function pyFloatText(text: string): boolean {
   );
 }
 
-/** json.dumps(sort_keys=True, separators=(",", ":"), ensure_ascii=False). */
-export function pySortedJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(pySortedJson).join(",")}]`;
-  if (value !== null && typeof value === "object")
-    return `{${Object.keys(value)
-      .sort()
-      .map(
-        (key) => `${JSON.stringify(key)}:${pySortedJson((value as Rec)[key])}`,
-      )
-      .join(",")}}`;
-  return JSON.stringify(value);
+/** The named set the operator picked for a new agent; null for the default. */
+async function operatorPermissions(
+  sets: PermissionSets,
+  name: unknown,
+): Promise<PermissionRecord | null> {
+  if (name === undefined || name === null) return null;
+  if (typeof name !== "string" || !name)
+    throw new HttpError(422, "permissions must name a permission set");
+  await sets.refresh();
+  try {
+    return sets.resolve({ name });
+  } catch (error) {
+    if (isValueError(error)) throw new HttpError(422, (error as Error).message);
+    throw error;
+  }
+}
+
+/** A store SQLite reports as damaged cannot be read by retrying: name it. */
+function damagedStore(error: unknown): HttpError | null {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (typeof code !== "string" || !/^SQLITE_(CORRUPT|NOTADB)/.test(code))
+    return null;
+  return new HttpError(500, {
+    code,
+    message: `This conversation's saved data couldn't be opened (${code}).`,
+  });
 }

@@ -3,17 +3,25 @@
 // Hashed chunks are immutable; other disk assets support conditional/ranges.
 // Async refresh serves last-good snapshots; entries get off-loop Brotli copies.
 
+import { guestOf } from "./request";
 import { createHash, randomBytes } from "node:crypto";
-import { readFile, realpath, stat, type FileHandle } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
 
 import { concatBytes, negotiateAcceptEncoding } from "../http_transport";
 import { htmlEscape } from "../auth/session";
-import { brandingFile, brandResponse, readBrand } from "../branding";
+import {
+  BRAND_ICON_NAMES,
+  brandingFile,
+  brandResponse,
+  defaultIconUrl,
+  readBrand,
+} from "../branding";
 import type { Release } from "../release";
 import { readTheme } from "../themes";
+import { HASHED_CHUNK } from "../launcher/hashed_chunk";
 import {
   IMMUTABLE_YEAR,
   PRIVATE_REVALIDATE,
@@ -21,11 +29,18 @@ import {
   conditionalJson,
   ifNoneMatchMatches,
 } from "./caching";
-import { HttpError, jsonResponse, type Router } from "./router";
-import { API_MAJOR, API_REVISION } from "./api_v1/schema";
+import {
+  HttpError,
+  jsonResponse,
+  sendReply,
+  type Handler,
+  type Router,
+} from "./router";
+import { API_MAJOR, API_REVISION } from "../shared/api_v1_schema";
+import { accessOf } from "./share_links";
 
 /** Content types for the static frontend assets served at /static. */
-export const STATIC_TYPES: Readonly<Record<string, string>> = {
+const STATIC_TYPES: Readonly<Record<string, string>> = {
   ".js": "application/javascript",
   ".css": "text/css",
   ".map": "application/json",
@@ -36,13 +51,11 @@ export const STATIC_TYPES: Readonly<Record<string, string>> = {
   ".woff2": "font/woff2",
   ".wasm": "application/wasm",
 };
-export const FRONTEND_ASSET_NAMES = ["app.js", "app.css"] as const;
-export const FRONTEND_REFRESH_MS = 1000;
-/** Split chunks carry a content hash (bun: name-<hash>.js). */
-const SPLIT_CHUNK_RE = /-[A-Za-z0-9]{6,}\.js$/;
+const FRONTEND_ASSET_NAMES = ["app.js", "app.css"] as const;
+const FRONTEND_REFRESH_MS = 1000;
 const CID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
-export type FrontendSnapshot = readonly [
+type FrontendSnapshot = readonly [
   shell: string,
   assets: ReadonlyMap<string, Uint8Array>,
   version: string,
@@ -74,7 +87,7 @@ export async function frontendGeneration(
 }
 
 /** Content identity for one complete, already-read frontend snapshot. */
-export function frontendGenerationBytes(
+function frontendGenerationBytes(
   shell: string,
   assets: ReadonlyMap<string, Uint8Array>,
 ): string {
@@ -82,6 +95,22 @@ export function frontendGenerationBytes(
   for (const name of FRONTEND_ASSET_NAMES)
     digest.update(name).update(assets.get(name) ?? "missing");
   return digest.digest("hex").slice(0, 20);
+}
+
+/**
+ * Names the desktop windows chunk that app.js imports in the shell's
+ * desktop-only preload, or drops the preload when no build names one.
+ */
+function preloadWindows(shell: string, app: Uint8Array | undefined): string {
+  const chunk = app
+    ? /import\("\.\/(host-[A-Za-z0-9]+\.js)"\)/u.exec(
+        new TextDecoder().decode(app),
+      )?.[1]
+    : undefined;
+  return shell.replace(
+    /<link rel="modulepreload" href="\/static\/__WINDOWS_CHUNK__"[^>]*>\n?/u,
+    (link) => (chunk ? link.replace("__WINDOWS_CHUNK__", chunk) : ""),
+  );
 }
 
 const readBytes = async (path: string) => new Uint8Array(await readFile(path));
@@ -195,6 +224,7 @@ export class FrontendCache {
       this.htmlPath,
       this.iconsPath,
       ...FRONTEND_ASSET_NAMES.map((name) => join(this.staticDir, name)),
+      ...BRAND_ICON_NAMES.map((name) => join(this.staticDir, "brand", name)),
     ];
   }
 
@@ -225,7 +255,10 @@ export class FrontendCache {
     }
     shell = await fillIconSlots(shell, this.iconsPath);
     const assets = new Map<string, Uint8Array>();
-    for (const name of FRONTEND_ASSET_NAMES) {
+    for (const name of [
+      ...FRONTEND_ASSET_NAMES,
+      ...BRAND_ICON_NAMES.map((name) => `brand/${name}`),
+    ]) {
       // Invariant: A staged dist publish briefly renames files away: an
       // ordinary gap.
       try {
@@ -240,7 +273,7 @@ export class FrontendCache {
         "frontend generation changed while being read",
       );
     for (const bytes of assets.values()) brotliCopy(bytes);
-    return [shell, assets, after];
+    return [preloadWindows(shell, assets.get("app.js")), assets, after];
   }
 
   async snapshot(): Promise<FrontendSnapshot> {
@@ -289,7 +322,7 @@ export function generationReloadScript(generation: string): string {
   window.addEventListener("DOMContentLoaded", () => {
     const notice = document.createElement("div");
     notice.setAttribute("role", "alert");
-    notice.style.cssText = "position:fixed;z-index:2147483647;inset:12px 12px auto;display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;padding:12px;background:var(--panel);color:var(--text);border:1px solid var(--warn);border-radius:10px;font-size:0.84375rem";
+    notice.style.cssText = "position:fixed;z-index:2147483647;inset:calc(12px + var(--standalone-top-inset, 0px)) 12px auto;display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;padding:12px;background:var(--panel);color:var(--text);border:1px solid var(--warn);border-radius:10px;font-size:0.84375rem";
     const button = document.createElement("button");
     button.type = "button";
     button.className = "btn sm";
@@ -437,8 +470,16 @@ export async function fileResponse(
 }
 
 export interface OpenedFile {
-  /** Response owns/closes this descriptor, served in 64 KiB reads. */
-  readonly handle: FileHandle;
+  /** Response owns/closes this reader, served in 64 KiB reads. */
+  readonly handle: {
+    read(
+      buffer: Uint8Array,
+      offset: number,
+      length: number,
+      position: number,
+    ): Promise<{ bytesRead: number }>;
+    close(): Promise<void>;
+  };
   readonly size: number;
 }
 
@@ -598,7 +639,7 @@ function respondRanged(
   });
 }
 
-export interface StaticRoutesDeps {
+interface StaticRoutesDeps {
   readonly frontend: Pick<FrontendCache, "snapshot">;
   /** The checkout's web/dist, for uncommon auxiliary assets. */
   readonly staticDir: string;
@@ -609,6 +650,7 @@ export interface StaticRoutesDeps {
   readonly themesFile: string;
   /** supervisor.readiness_snapshot: the one readiness authority. */
   readinessSnapshot(): unknown;
+  sleepCheckUrl?: string;
 }
 
 export function registerStaticRoutes(
@@ -617,7 +659,7 @@ export function registerStaticRoutes(
 ): void {
   router.get("/", async (ex) => {
     // Invariant: Derive the version from the same shell bytes that are served.
-    const [shell, , version] = await deps.frontend.snapshot();
+    const [shell, assets, version] = await deps.frontend.snapshot();
     const theme = await readTheme(deps.themesFile);
     const brand = brandResponse(
       await readBrand(brandingFile(dirname(deps.themesFile))),
@@ -631,12 +673,23 @@ export function registerStaticRoutes(
       __VERSION__: version,
       __THEME__: theme.css,
     };
+    // Invariant: the app knows at first paint whether it is the operator or a
+    // guest; `<` is escaped so the JSON cannot end the script element.
+    const access = JSON.stringify(accessOf(ex)).replace(/</g, "\\u003c");
     const page = shell
       .replace("<html ", embed ? "<html data-embed " : "<html ")
       .replace(
-        /(href|src)="\/static\/brand\/(?:favicon-32\.png|favicon\.svg|apple-touch-icon\.png|mark\.svg)"/gu,
-        (original, attr: string) =>
-          brand.icon ? `${attr}="${brand.icon}"` : original,
+        'id="brand-name"',
+        brand.custom_name ? 'id="brand-name"' : 'id="brand-name" hidden',
+      )
+      .replace(
+        /(href|src)="\/static\/brand\/(favicon(?:-dark)?-32\.png|favicon\.svg|apple-touch-icon\.png|mark\.svg)"/gu,
+        (original, attr: string, name: string) =>
+          brand.icon
+            ? `${attr}="${brand.icon}"`
+            : name === "mark.svg"
+              ? original
+              : `${attr}="${defaultIconUrl(name, assets)}"`,
       )
       .replace(
         /(<link rel="icon"[^>]*type=")[^"]*"/gu,
@@ -644,11 +697,28 @@ export function registerStaticRoutes(
           brand.icon ? `${prefix}${brand.icon_type}"` : original,
       )
       .replace(/__APP__|__VERSION__|__THEME__/gu, (token) => tokens[token]!)
-      .replace('id="theme"', `id="theme" data-version="${theme.version}"`);
-    return conditionalBytes(ex.request, page, "text/html", PRIVATE_REVALIDATE);
+      .replace(
+        'id="theme"',
+        `id="theme" data-version="${theme.version}"${theme.customCss ? ` data-custom-css="${htmlEscape(theme.customCss)}"` : ""}`,
+      );
+    const response = conditionalBytes(
+      ex.request,
+      page.replace(
+        "</head>",
+        () =>
+          `<script type="application/json" id="access">${access}</script></head>`,
+      ),
+      "text/html",
+      PRIVATE_REVALIDATE,
+    );
+    response.headers.set(
+      "content-security-policy",
+      "font-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self' data: blob:; object-src 'none'; base-uri 'self'",
+    );
+    return response;
   });
 
-  router.get("/app-icon", async () => {
+  router.add(["GET", "HEAD"], "/app-icon", async () => {
     const { icon } = await readBrand(brandingFile(dirname(deps.themesFile)));
     if (!icon) throw new HttpError(404);
     return new Response(new Uint8Array(Buffer.from(icon.data, "base64")), {
@@ -671,9 +741,9 @@ export function registerStaticRoutes(
     });
   });
 
-  router.get("/api/version", async (ex) => {
+  router.api("GET /api/version", async (ex) => {
     const [, , version] = await deps.frontend.snapshot();
-    return conditionalJson(ex.request, {
+    const reply = {
       version,
       api: API_MAJOR,
       api_revision: API_REVISION,
@@ -682,10 +752,12 @@ export function registerStaticRoutes(
         deps.displayName,
       release: deps.release,
       theme: (await readTheme(deps.themesFile)).version,
-    });
+      ...(deps.sleepCheckUrl ? { check_url: deps.sleepCheckUrl } : {}),
+    };
+    return sendReply(ex, reply, (data) => conditionalJson(ex.request, data));
   });
 
-  router.get("/api/status", async () => {
+  router.get("/api/status", async (ex) => {
     let snapshot: unknown = null;
     try {
       snapshot = deps.readinessSnapshot();
@@ -707,65 +779,67 @@ export function registerStaticRoutes(
         active === null ||
         (Number.isInteger(active) && (active as number) >= 0)
       )
-        return jsonResponse({ ready, active_agents: active }, 200, noStore);
+        // Invariant: the count spans every tree, so guests don't get it.
+        return jsonResponse(
+          { ready, active_agents: guestOf(ex) ? null : active },
+          200,
+          noStore,
+        );
     }
     return jsonResponse({ ready: false, active_agents: null }, 200, noStore);
   });
 
-  router.get(
-    "/static/{path:path}",
-    async (ex) => {
-      // Invariant: Behind auth like the page itself; resolved inside staticDir
-      // only.
-      const path = ex.params.path!;
-      const requested = ex.query.v ?? null;
-      const [, cachedAssets, current] = await deps.frontend.snapshot();
-      const cached = cachedAssets.get(path);
-      const ext = suffix(path);
-      if (cached !== undefined) {
-        const media = STATIC_TYPES[ext] ?? "application/octet-stream";
-        if (ext === ".js" && requested !== current)
-          return reloadResponse(current);
-        const brotli = acceptsBrotli(ex.request.headers)
-          ? brotliCopy(cached)
-          : undefined;
-        return conditionalBytes(
-          ex.request,
-          brotli ?? cached,
-          media,
-          requested === current ? IMMUTABLE_YEAR : PRIVATE_REVALIDATE,
-          brotli ? { "content-encoding": "br" } : {},
-        );
-      }
-      const base = await realpath(resolve(deps.staticDir)).catch(() =>
-        resolve(deps.staticDir),
-      );
-      let full: string;
-      try {
-        full = await realpath(resolve(base, path));
-      } catch {
-        throw new HttpError(404);
-      }
-      if (full !== base && !full.startsWith(base + sep))
-        throw new HttpError(404);
-      const info = await stat(full).catch(() => null);
-      if (!info?.isFile()) throw new HttpError(404);
-      const name = basename(full);
-      const fullExt = suffix(full);
-      const media = STATIC_TYPES[fullExt] ?? "application/octet-stream";
-      const isEntry = (FRONTEND_ASSET_NAMES as readonly string[]).includes(
-        name,
-      );
-      const isChunk =
-        fullExt === ".js" && !isEntry && SPLIT_CHUNK_RE.test(name);
-      // Invariant: Never execute a new bundle inside an older HTML shell.
-      if (fullExt === ".js" && isEntry && requested !== current)
+  const staticHandler: Handler = async (ex) => {
+    // Invariant: Resolve only inside staticDir.
+    const path = ex.params.path ?? ex.path.slice("/static/".length);
+    const requested = ex.query.v ?? null;
+    const [, cachedAssets, current] = await deps.frontend.snapshot();
+    const cached = path.startsWith("brand/")
+      ? undefined
+      : cachedAssets.get(path);
+    const ext = suffix(path);
+    if (cached !== undefined) {
+      const media = STATIC_TYPES[ext] ?? "application/octet-stream";
+      if (ext === ".js" && requested !== current)
         return reloadResponse(current);
-      return fileResponse(ex.request, full, media, {
-        "cache-control":
-          requested === current || isChunk ? IMMUTABLE_YEAR : "no-cache",
-      });
-    },
-    { query: { v: { type: "str" } } },
-  );
+      const brotli = acceptsBrotli(ex.request.headers)
+        ? brotliCopy(cached)
+        : undefined;
+      return conditionalBytes(
+        ex.request,
+        brotli ?? cached,
+        media,
+        requested === current ? IMMUTABLE_YEAR : PRIVATE_REVALIDATE,
+        brotli ? { "content-encoding": "br" } : {},
+      );
+    }
+    const base = await realpath(resolve(deps.staticDir)).catch(() =>
+      resolve(deps.staticDir),
+    );
+    let full: string;
+    try {
+      full = await realpath(resolve(base, path));
+    } catch {
+      throw new HttpError(404);
+    }
+    if (full !== base && !full.startsWith(base + sep)) throw new HttpError(404);
+    const info = await stat(full).catch(() => null);
+    if (!info?.isFile()) throw new HttpError(404);
+    const name = basename(full);
+    const fullExt = suffix(full);
+    const media = STATIC_TYPES[fullExt] ?? "application/octet-stream";
+    const isEntry = (FRONTEND_ASSET_NAMES as readonly string[]).includes(name);
+    const isChunk = fullExt === ".js" && !isEntry && HASHED_CHUNK.test(name);
+    // Invariant: Never execute a new bundle inside an older HTML shell.
+    if (fullExt === ".js" && isEntry && requested !== current)
+      return reloadResponse(current);
+    return fileResponse(ex.request, full, media, {
+      "cache-control":
+        requested === current || isChunk ? IMMUTABLE_YEAR : "no-cache",
+    });
+  };
+  const query = { query: { v: { type: "str" as const } } };
+  router.get("/static/{path:path}", staticHandler, query);
+  for (const name of BRAND_ICON_NAMES)
+    router.add(["HEAD"], `/static/brand/${name}`, staticHandler, query);
 }

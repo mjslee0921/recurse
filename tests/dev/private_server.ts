@@ -31,7 +31,14 @@ export function privateEnv(
   extra: Record<string, string> = {},
 ): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const name of ["PATH", "LANG", "TERM", "USER", "TZ"])
+  for (const name of [
+    "PATH",
+    "LANG",
+    "TERM",
+    "USER",
+    "TZ",
+    "RECURSE_MODEL_TRACE_DIR",
+  ])
     if (process.env[name] !== undefined) env[name] = process.env[name]!;
   return Object.assign(env, {
     HOME: join(root, "home"),
@@ -92,8 +99,8 @@ export async function scriptedModel(
 }
 
 /**
- * Start `src/server.ts` on 127.0.0.1:`port` (0: any free port) and sign in;
- * `owned` gets the pid at spawn, and aborting `signal` ends wait and spawn.
+ * Start, sign in on 127.0.0.1:`port` (0: any) and await `/api/status` ready
+ * (creates 503 before; `untilReady: false` skips). `owned` records the pid.
  */
 export async function startPrivateServer(options: {
   env: Record<string, string>;
@@ -102,13 +109,28 @@ export async function startPrivateServer(options: {
   owned: (pid: number, exited: Promise<number>) => void;
   signal: AbortSignal;
   bunArgs?: readonly string[];
+  lifetimeSeconds?: number;
+  untilReady?: boolean;
 }): Promise<PrivateServer> {
-  const { signal } = options;
+  const { signal, lifetimeSeconds } = options;
+  if (
+    lifetimeSeconds !== undefined &&
+    (!Number.isFinite(lifetimeSeconds) || lifetimeSeconds <= 0)
+  )
+    throw new Error("server lifetime must be positive and finite");
   await writeFile(options.logFile, "");
   signal.throwIfAborted();
   const started = performance.now();
   const proc = Bun.spawn(
     [
+      ...(lifetimeSeconds === undefined
+        ? []
+        : [
+            "timeout",
+            "--signal=TERM",
+            "--kill-after=5s",
+            `${lifetimeSeconds}s`,
+          ]),
       process.execPath,
       ...(options.bunArgs ?? []),
       join(ROOT, "src", "server.ts"),
@@ -148,6 +170,18 @@ export async function startPrivateServer(options: {
   const cookie = login.headers.get("set-cookie")?.split(";")[0];
   if (login.status !== 303 || !cookie)
     throw new Error(`login failed: ${login.status}`);
+  while (options.untilReady !== false) {
+    signal.throwIfAborted();
+    if (performance.now() - started > 300_000 || proc.exitCode !== null)
+      throw new Error(`server did not become ready; see ${options.logFile}`);
+    const status = await fetch(`${base}/api/status`, {
+      headers: { cookie },
+      signal,
+    });
+    if (status.ok && ((await status.json()) as { ready?: boolean }).ready)
+      break;
+    await sleep(50);
+  }
   return {
     pid: proc.pid,
     exited: proc.exited,

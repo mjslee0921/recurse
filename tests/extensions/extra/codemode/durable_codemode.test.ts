@@ -13,15 +13,15 @@ import {
   withAbortSignal,
 } from "@earendil-works/chord/context";
 import { LiveDoc } from "@earendil-works/pi-durable";
-import type { DurableHost } from "../../../../src/agents/durable/host.ts";
+import type { DurableHost } from "../../../../src/agents/durable/host";
 import { McpServers } from "../../../../src/extensions/extra/mcp/mcp.ts";
+import { localEnvironment } from "../../../../src/agents/durable/host/local_environment.ts";
 import { mcpStatuses } from "../../../../src/extensions/extra/mcp/status.ts";
 import piTools from "../../../backend/fixtures/durable_host/pi-tools.json";
 import {
   fauxHost,
   held,
   idle,
-  lifecycle,
   until,
 } from "../../../backend/fixtures/durable_host/host.ts";
 
@@ -30,7 +30,9 @@ const FIXTURE = join(
   "../../../backend/fixtures/mcp_probe_server.mjs",
 );
 const roots: string[] = [];
+const environments: ReturnType<typeof localEnvironment>[] = [];
 afterAll(() => {
+  for (const environment of environments) environment.close();
   for (const root of roots) rmSync(root, { recursive: true, force: true });
 });
 type Rec = Record<string, any>;
@@ -62,11 +64,24 @@ function script(
   verdict = (_action: string) => "OK",
 ) {
   const reviews: string[] = [];
+  const reviewTurns: string[][] = [];
   const requests: string[] = [];
   let next = 0;
   const step: FauxResponseStep = async (request, ...rest) => {
     if (JSON.stringify(request).includes("untrusted record of a user's")) {
       const action = JSON.stringify(request.messages.at(-1)?.content);
+      const turns = request.messages.filter(
+        (message) => message.role === "user",
+      );
+      reviewTurns.push(
+        turns.map((message) =>
+          typeof message.content === "string"
+            ? message.content
+            : message.content
+                .map((block) => (block.type === "text" ? block.text : ""))
+                .join(""),
+        ),
+      );
       reviews.push(
         JSON.stringify(
           request.messages
@@ -81,7 +96,7 @@ function script(
     return typeof answer === "function" ? answer(request, ...rest) : answer;
   };
   faux.setResponses(Array(60).fill(step));
-  return { reviews, requests };
+  return { reviews, reviewTurns, requests };
 }
 
 const codemode = (code: string) =>
@@ -109,6 +124,9 @@ async function ownGroup(marker: string) {
   const own = (await readFile("/proc/self/stat", "utf8")).split(") ")[1]!;
   expect([...groups]).toHaveLength(1);
   expect([...groups][0]).not.toBe(Number(own.split(" ")[2]));
+  const leader = await readFile(`/proc/${[...groups][0]}/stat`, "utf8");
+  const parent = leader.split(") ")[1]!.split(" ")[1];
+  expect(await readFile(`/proc/${parent}/cmdline`, "utf8")).toContain("pi-env");
 }
 
 async function latest(host: DurableHost, kind: string, callId?: string) {
@@ -126,7 +144,7 @@ async function latest(host: DurableHost, kind: string, callId?: string) {
 
 describe("codemode on Durable", () => {
   // Regression: #2856 native read images must reach the next model request from scripts.
-  test("all native tools remain callable from scripts without a codemode section and with image results", async () => {
+  test("all native tools remain callable from scripts, no script-only section without MCP, and image results", async () => {
     const { host, faux, root, work } = setup("cm-read-image");
     await mkdir(host.collection("c1", {}), { recursive: true });
     writeFileSync(join(root, "mcp.json"), JSON.stringify({ mcpServers: {} }));
@@ -140,7 +158,7 @@ describe("codemode on Durable", () => {
     );
     const { requests } = script(faux, [
       codemode(
-        "await tools.write({path:'created.txt',content:'original'}); await tools.edit({path:'created.txt',edits:[{oldText:'original',newText:'updated'}]}); text(await tools.env({action:'set',name:'PROMPT_TOOL_CHECK',value:'available'})); text(await tools.bash({command:'printf \"%s\" \"$PROMPT_TOOL_CHECK\"'})); text(await tools.publish({paths:['created.txt']})); text(await tools.find({pattern:'note.txt'})); text(await tools.grep({pattern:'unchanged',path:'note.txt'})); const note = await tools.read({path:'note.txt',offset:2,limit:1}); text({kind:typeof note,note}); image(await tools.read({path:'pixel.png'}));",
+        "await tools.write({path:'created.txt',content:'original'}); await tools.edit({path:'created.txt',edits:[{oldText:'original',newText:'updated'}]}); text(await tools.env_vars({action:'set',name:'PROMPT_TOOL_CHECK',value:'available'})); text(await tools.bash({command:'printf \"%s\" \"$PROMPT_TOOL_CHECK\"'})); text(await tools.publish({paths:['created.txt']})); text(await tools.artifact({action:'list'})); text(await tools.recurse_settings({action:'levels'})); text(await tools.find({pattern:'note.txt'})); text(await tools.grep({pattern:'unchanged',path:'note.txt'})); const note = await tools.read({path:'note.txt',offset:2,limit:1}); text({kind:typeof note,note}); image(await tools.read({path:'pixel.png'}));",
       ),
       fauxAssistantMessage("saw image and text"),
     ]);
@@ -158,7 +176,10 @@ describe("codemode on Durable", () => {
       const sections = capture.context.messages.flatMap((message: Rec) =>
         message.sections?.codemode ? [message.sections.codemode] : [],
       );
-      expect(sections).toHaveLength(0);
+      const agent = await (await host.open("c1")).conversation.agent(context);
+      const deferred = agent.deferred.map((tool) => tool.name);
+      expect(deferred).toEqual([]);
+      expect(sections).toEqual([]);
       expect(
         capture.context.messages
           .flatMap((message: Rec) => message.toolsAdded ?? [])
@@ -172,7 +193,6 @@ describe("codemode on Durable", () => {
       expect(JSON.stringify(capture)).not.toContain(
         "The `codemode` section of the system prompt lists",
       );
-      const agent = await (await host.open("c1")).conversation.agent(context);
       const offered = new Set(agent.tools.map((tool) => tool.name));
       const native = agent.callable.filter((tool) => offered.has(tool.name));
       const block = ((await host.view("c1")).blocks as Rec[]).find(
@@ -273,7 +293,7 @@ describe("codemode on Durable", () => {
     }
   });
 
-  test("parallel servers complete long calls and invalid arguments produce an error row", async () => {
+  test("parallel servers complete long calls, invalid arguments produce an error row, and a removed server loses its tools", async () => {
     const { host, faux, root } = setup("cm-parallel");
     const probe = { command: process.execPath, args: [FIXTURE] };
     writeFileSync(
@@ -285,6 +305,10 @@ describe("codemode on Durable", () => {
         "text(await Promise.all([tools.mcp__a__sleep({ms:3000}), tools.mcp__b__sleep({ms:3000})])); try { await tools.mcp__a__echo({}); } catch (error) { text(error.message); }",
       ),
       fauxAssistantMessage("done"),
+      codemode(
+        "text(await describeNamespace('mcp__a')); try { await tools.mcp__b__echo({text:'gone'}); } catch (error) { text(error.message); }",
+      ),
+      fauxAssistantMessage("after removal"),
     ]);
     try {
       await host.setSafetyReviewOff("c1", true);
@@ -299,13 +323,28 @@ describe("codemode on Durable", () => {
         "ok",
         "error",
       ]);
+      writeFileSync(
+        join(root, "mcp.json"),
+        JSON.stringify({ mcpServers: { a: probe } }),
+      );
+      await host.send("c1", "after b is removed", "removed");
+      await until(idle(host));
+      const removed = await latest(host, "pi.tool-result");
+      expect(removed).toContain('"name":"mcp__a","description":"MCP server a"');
+      expect(removed).toContain("tools.mcp__b__echo does not exist");
+      expect(
+        removed!.split("Available:")[1]!.split(". await api(")[0],
+      ).toContain("mcp__a__echo");
+      expect(
+        removed!.split("Available:")[1]!.split(". await api(")[0],
+      ).not.toContain("mcp__b__");
     } finally {
       await host.close();
     }
   });
 
-  // Regression: #3013 module-3 scripts started on Pi 1.4 must still return read images after a Pi 1.5 restart.
-  test("a restarted legacy script reconnects MCP and reads an image", async () => {
+  // Regression: #3013 a script killed mid-run reconnects MCP and still returns read images after a restart.
+  test("a restarted script reconnects MCP and reads an image", async () => {
     const { root, host, faux, work } = setup("cm-restart");
     writeFileSync(
       join(work, "pixel.png"),
@@ -317,7 +356,11 @@ describe("codemode on Durable", () => {
         mcpServers: {
           probe: {
             command: process.execPath,
-            args: [FIXTURE, `--attempts=${join(root, "restart-attempts")}`],
+            args: [
+              FIXTURE,
+              `--attempts=${join(root, "restart-attempts")}`,
+              `--calls=${join(root, "restart-calls")}`,
+            ],
           },
         },
       }),
@@ -437,12 +480,18 @@ describe("codemode on Durable", () => {
     const { host, faux, root, work } = setup("cm-capabilities");
     const config = await readFile(join(root, "mcp.json"), "utf8");
     writeFileSync(join(root, "mcp.json"), JSON.stringify({ mcpServers: {} }));
-    writeFileSync(join(work, "note"), "normal tool result");
+    for (const index of [1, 2, 3])
+      writeFileSync(
+        join(work, `note${index}`),
+        Array.from({ length: 750 }, (_, line) =>
+          line === 375 ? `normal tool result ${index}` : "x".repeat(31),
+        ).join("\n"),
+      );
     const initial = script(
       faux,
       [
         codemode(
-          "text(await tools.read({path:'note'})); await tools.write({path:'denied',content:'x'});",
+          "for (const path of ['note1','note2','note3']) text(await tools.read({path})); await tools.write({path:'denied',content:'x'});",
         ),
         fauxAssistantMessage("done"),
       ],
@@ -454,10 +503,15 @@ describe("codemode on Durable", () => {
       const before = JSON.parse(
         (await (await host.open("c1")).captures.latest("c1"))!.json,
       );
-      expect(
-        before.context.messages[0].toolsAdded.map((tool: Rec) => tool.name),
-      ).toContain("codemode");
-      expect(initial.requests.join("\n")).toContain("normal tool result");
+      const offered = before.context.messages[0].toolsAdded as Rec[];
+      expect(offered.map((tool) => tool.name)).toContain("codemode");
+      expect(initial.requests.join("\n")).not.toContain(
+        "Warning: truncated output",
+      );
+      for (const index of [1, 2, 3])
+        expect(initial.requests.join("\n")).toContain(
+          `normal tool result ${index}`,
+        );
       expect(initial.reviews).toHaveLength(1);
       expect(initial.reviews[0]).toContain("codemode");
       expect(initial.reviews[0]).toContain("write");
@@ -578,8 +632,53 @@ describe("codemode on Durable", () => {
       await host.close();
     }
   });
+  test("the whole output is cut at the default budget unless the script sets its own", async () => {
+    const { host, faux } = setup("cm-output-cap");
+    try {
+      await host.setSafetyReviewOff("c1", true);
+      const pieces = script(faux, [
+        codemode(
+          "for (let i = 0; i < 3; i++) text('a'.repeat(24000) + 'MID' + i);",
+        ),
+        fauxAssistantMessage("done"),
+      ]);
+      await host.send("c1", "three large pieces", "cap1");
+      await until(idle(host));
+      expect(pieces.requests.join("\n")).toContain("MID2");
+      expect(pieces.requests.join("\n")).not.toContain(
+        "Warning: truncated output",
+      );
+      const own = script(faux, [
+        codemode(
+          '// @options: {"timeout_ms":60000}\ntext("d".repeat(60000) + "END");',
+        ),
+        codemode(
+          '// @options: {"max_output_tokens":1000}\ntext("e".repeat(8000));',
+        ),
+        fauxAssistantMessage("done"),
+      ]);
+      await host.send("c1", "own options", "cap3");
+      await until(idle(host));
+      expect(own.requests.join("\n")).toContain("dEND");
+      expect(own.requests.join("\n")).toContain(
+        "Warning: truncated output (original token count: 2000)",
+      );
+      const total = script(faux, [
+        codemode("for (let i = 0; i < 5; i++) text('c'.repeat(24000));"),
+        fauxAssistantMessage("done"),
+      ]);
+      await host.send("c1", "many pieces", "cap2");
+      await until(idle(host));
+      expect(total.requests.join("\n")).toContain(
+        "Warning: truncated output (original token count: 300",
+      );
+      expect(total.requests.join("\n")).toContain("[Full output: ");
+    } finally {
+      await host.close();
+    }
+  });
   test("native nested calls retain the complete result and bound displayed rows", async () => {
-    const { host, faux } = setup("cm-progress");
+    const { host, faux, records } = setup("cm-progress");
     const last = held(fauxAssistantMessage("done"));
     const count = 105;
     script(faux, [
@@ -589,7 +688,9 @@ describe("codemode on Durable", () => {
       last.step,
     ]);
     const { conversation } = await host.open("c1");
-    await host.setSafetyReviewOff("c1", true);
+    records.c1!.safety_off = true;
+    records.c1!.safety_rev = 1;
+    await host.setSafetyReviewOff("c1", true, 1);
     try {
       await host.send("c1", "go", "r1");
       await last.started;
@@ -710,15 +811,13 @@ describe("codemode on Durable", () => {
         },
       }),
     );
-    let oldGroup = 0;
     const last = held(fauxAssistantMessage("done"));
     const { requests } = script(faux, [
       codemode('return await tools.mcp__probe__echo({text:"hello"})'),
       async () => {
         await until(
-          async () => (await markerProcesses("cm-call-failed")).length === 1,
+          async () => (await markerProcesses("cm-call-failed")).length === 0,
         );
-        oldGroup = (await markerProcesses("cm-call-failed"))[0]![1]!;
         return codemode('return await tools.mcp__probe__echo({text:"again"})');
       },
       last.step,
@@ -726,13 +825,6 @@ describe("codemode on Durable", () => {
     try {
       await host.send("c1", "call the probe", "r1");
       await last.started;
-      await until(async () => {
-        const procs = await markerProcesses("cm-call-failed");
-        return procs.length === 1 && procs[0]![1] !== oldGroup;
-      });
-      expect(() => process.kill(-oldGroup, 0)).toThrow(
-        expect.objectContaining({ code: "ESRCH" }),
-      );
       expect(await latest(host, "pi.tool-result")).toContain(
         "MCP server probe unavailable: exited with code 17",
       );
@@ -809,7 +901,7 @@ describe("codemode on Durable", () => {
 
   test("a nested review sees the same evidence as a direct review of the same round", async () => {
     const { host, faux, work } = setup("cm-evidence");
-    const { reviews } = script(faux, [
+    const { reviews, reviewTurns } = script(faux, [
       fauxAssistantMessage(
         [fauxToolCall("bash", { command: "echo earlier" }, { id: "b0" })],
         { stopReason: "toolUse" },
@@ -835,15 +927,17 @@ describe("codemode on Durable", () => {
       await until(() => existsSync(join(work, "nested.txt")));
       await until(idle(host));
       expect(existsSync(join(work, "direct.txt"))).toBe(true);
-      const evidence = (review: string) =>
-        /CONVERSATION EVIDENCE START([\s\S]*)CONVERSATION EVIDENCE END/.exec(
-          review,
-        )![1];
       expect(reviews).toHaveLength(2);
+      const [direct, nested] = reviewTurns as [string[], string[]];
+      expect(direct).toHaveLength(2);
+      expect(direct[1]).toStartWith("\n>>> CONVERSATION EVIDENCE END");
+      expect(direct[0]).not.toContain(">>> PROPOSED ACTION START");
+      expect(nested).toHaveLength(3);
+      expect(nested.slice(0, 2)).toEqual(direct);
+      expect(nested[2]).toContain("(no new evidence)");
       expect(reviews[0]).not.toContain("calledBy");
-      expect(evidence(reviews[1]!)).toBe(evidence(reviews[0]!));
-      expect(evidence(reviews[0]!)).toContain("first done");
-      expect(evidence(reviews[0]!)).toContain("echo earlier");
+      expect(direct[0]).toContain("first done");
+      expect(direct[0]).toContain("echo earlier");
     } finally {
       await host.close();
     }
@@ -922,26 +1016,201 @@ describe("codemode on Durable", () => {
     }
   }, 60_000);
 
-  function servers(
-    mcpServers: Rec,
-    ownDelayMs = 0,
-    env: Record<string, string> = {},
-  ) {
+  // Feature: #3886 long scripts continue in the background with reviewed calls, notices, wait, Stop and restart.
+  test("a script past the foreground window backgrounds, stays reviewed, notifies once, and stops or resumes", async () => {
+    const { host, faux, root, work } = setup("cm-background");
+    host.deps.shellConfig = { foregroundWaitMs: 300 };
+    const call = (id: string, code: string) =>
+      fauxAssistantMessage([fauxToolCall("codemode", { code }, { id })], {
+        stopReason: "toolUse",
+      });
+    const gated = (gate: string, log: string) =>
+      [
+        `await tools.bash({ command: "echo run >> ${log}" });`,
+        `while (!String(await tools.bash({ command: "sleep 0.05; cat ${gate}" }).catch(() => "")).includes("go")) {}`,
+        `await tools.bash({ command: "touch after-${gate}.txt" });`,
+        `return "finished ${gate}";`,
+      ].join("\n");
+    const users = async (current: DurableHost) => {
+      const view = await (
+        await current.open("c1")
+      ).conversation.context(context);
+      return view.entries
+        .filter((entry) => entry.kind === "pi.user")
+        .map((entry) => JSON.stringify((entry.model![0] as Rec).content ?? ""));
+    };
+    const live = async (current: DurableHost) => {
+      const { harness } = await current.open("c1");
+      return (await harness.inspect(context)).tasks
+        .map((task) => task.record)
+        .filter(
+          (record) =>
+            ["recurse.script", "pi.tool"].includes(record.kind) &&
+            record.state.status !== "terminal",
+        );
+    };
+    const { reviews, reviewTurns, requests } = script(faux, [
+      call("first", gated("gate1", "first.log")),
+      fauxAssistantMessage([fauxToolCall("wait", {}, { id: "w" })], {
+        stopReason: "toolUse",
+      }),
+      fauxAssistantMessage("saw first"),
+      call("second", gated("never", "second.log")),
+      fauxAssistantMessage("second started"),
+      call(
+        "timed",
+        `// @options: {"timeout_ms": 1500}\n${gated("never", "timed.log")}`,
+      ),
+      fauxAssistantMessage("timed started"),
+      fauxAssistantMessage("saw timed"),
+      call("third", gated("gate3", "third.log")),
+      fauxAssistantMessage("third started"),
+    ]);
+    try {
+      await host.send("c1", "go", "r1");
+      await until(
+        async () =>
+          (await latest(host, "pi.tool-result", "first"))?.includes(
+            "backgrounded as script",
+          ) === true,
+      );
+      const first = /script `([^`]+)`/.exec(
+        (await latest(host, "pi.tool-result", "first"))!,
+      )![1]!;
+      await until(() => host.shells("c1").items.length === 1);
+      expect(host.shells("c1").items).toEqual([
+        expect.objectContaining({
+          id: first,
+          mode: "background",
+          command: expect.stringContaining("codemode: await tools.bash"),
+        }),
+      ]);
+      await until(() => requests.length >= 2);
+      writeFileSync(join(work, "gate1"), "go");
+      await until(
+        async () => (await latest(host, "pi.assistant")) === "saw first",
+      );
+      await until(idle(host));
+      expect(await latest(host, "pi.tool-result", "w")).toBe(
+        "A backgrounded shell reported; its notice follows this result.",
+      );
+      const notices = (await users(host)).filter((text) =>
+        text.includes(`Script \`${first}\``),
+      );
+      expect(notices).toHaveLength(1);
+      expect(notices[0]).toContain("finished:");
+      expect(notices[0]).toContain("finished gate1");
+      expect(existsSync(join(work, "after-gate1.txt"))).toBe(true);
+      const reviewed = reviewTurns.findIndex((turns) =>
+        turns.join("").includes("touch after-gate1.txt"),
+      );
+      expect(reviewed).toBeGreaterThan(-1);
+      expect(reviewTurns[reviewed]!.join("")).toContain(
+        `backgrounded as script`,
+      );
+      expect(reviews.some((review) => review.includes("first.log"))).toBe(true);
+      expect(host.shells("c1").items).toEqual([]);
+
+      await host.send("c1", "second", "r2");
+      await until(
+        async () => (await latest(host, "pi.assistant")) === "second started",
+      );
+      await until(idle(host));
+      await until(() => host.shells("c1").items.length === 1);
+      await host.stopProcesses("c1");
+      await until(() => host.shells("c1").items.length === 0);
+      await until(async () => (await live(host)).length === 0);
+      expect(
+        (await users(host)).filter((text) => text.includes("Script `")),
+      ).toHaveLength(1);
+
+      await host.send("c1", "timed", "rt");
+      await until(
+        async () => (await latest(host, "pi.assistant")) === "saw timed",
+      );
+      await until(idle(host));
+      const timed = /script `([^`]+)`/.exec(
+        (await latest(host, "pi.tool-result", "timed"))!,
+      )![1]!;
+      const expired = (await users(host)).filter((text) =>
+        text.includes(`Script \`${timed}\``),
+      );
+      expect(expired).toHaveLength(1);
+      expect(expired[0]).toContain("failed:");
+      expect(expired[0]).toContain("timed out");
+
+      await host.send("c1", "third", "r3");
+      await until(
+        async () => (await latest(host, "pi.assistant")) === "third started",
+      );
+      await until(idle(host));
+      const third = /script `([^`]+)`/.exec(
+        (await latest(host, "pi.tool-result", "third"))!,
+      )![1]!;
+      await host.close();
+      const restarted = fauxHost(root, undefined, true);
+      restarted.host.deps.shellConfig = { foregroundWaitMs: 300 };
+      const denied = script(
+        restarted.faux,
+        [
+          fauxAssistantMessage("saw third"),
+          call(
+            "fourth",
+            `${gated("gate4", "fourth.log").replace(/return .*$/, "")}for (;;) await tools.bash({ command: "touch denied-4" }).catch(() => undefined);`,
+          ),
+          fauxAssistantMessage("fourth started"),
+        ],
+        (action) => (action.includes("denied-4") ? "DENY: not allowed" : "OK"),
+      );
+      try {
+        await restarted.host.openLive();
+        writeFileSync(join(work, "gate3"), "go");
+        await until(
+          async () =>
+            (await latest(restarted.host, "pi.assistant")) === "saw third",
+        );
+        await until(idle(restarted.host));
+        const resumed = (await users(restarted.host)).filter((text) =>
+          text.includes(`Script \`${third}\``),
+        );
+        expect(resumed).toHaveLength(1);
+        expect(resumed[0]).toContain("finished gate3");
+        expect(await readFile(join(work, "third.log"), "utf8")).toBe("run\n");
+
+        await restarted.host.send("c1", "fourth", "r4");
+        await until(
+          async () =>
+            (await latest(restarted.host, "pi.assistant")) === "fourth started",
+        );
+        await until(idle(restarted.host));
+        writeFileSync(join(work, "gate4"), "go");
+        await until(async () => (await live(restarted.host)).length === 0);
+        expect(restarted.host.shells("c1").items).toEqual([]);
+        expect(
+          denied.reviews.filter((review) => review.includes("denied-4")),
+        ).toHaveLength(3);
+        expect(existsSync(join(work, "denied-4"))).toBe(false);
+      } finally {
+        await restarted.host.close();
+      }
+    } finally {
+      await host.close();
+    }
+  }, 60_000);
+
+  function servers(mcpServers: Rec, env: Record<string, string> = {}) {
     const root = mkdtempSync(join(tmpdir(), "durable-mcp-"));
     roots.push(root);
     writeFileSync(join(root, "mcp.json"), JSON.stringify({ mcpServers }));
+    const environment = localEnvironment(() => {});
+    environments.push(environment);
     return new McpServers({
       configPath: join(root, "mcp.json"),
       scope: async () => ({
         cwd: root,
         env: { PATH: process.env.PATH!, ...env },
       }),
-      own: async (proc) => {
-        await Bun.sleep(ownDelayMs);
-        await lifecycle.registerProcess(proc, "mcp", "c1");
-      },
-      release: async (proc) =>
-        (await lifecycle.cleanupProcessObject(proc)) !== false,
+      environment: async () => ({ connection: environment }),
       report: () => undefined,
     });
   }
@@ -958,7 +1227,7 @@ describe("codemode on Durable", () => {
     const closed = mcp.close();
     try {
       await expect(pending).rejects.toThrow();
-      expect(await closed).toBe(true);
+      await closed;
       expect(await markerProcesses("cm-late-close")).toEqual([]);
     } finally {
       await mcp.close();
@@ -1018,7 +1287,6 @@ describe("codemode on Durable", () => {
           },
         },
       },
-      0,
       {
         ...Object.fromEntries(credentials.map((name) => [name, "test-only"])),
         UNRELATED_AGENT_VARIABLE: "private",
@@ -1042,7 +1310,7 @@ describe("codemode on Durable", () => {
       expect(await call("env", { name: "OPTED_IN" })).toBe("env:test-only");
       expect(await call("env", { name: "FROM_COMMAND" })).toBe("env:test-only");
     } finally {
-      expect(await mcp.close()).toBe(true);
+      await mcp.close();
     }
   }, 60_000);
 
@@ -1062,8 +1330,8 @@ describe("codemode on Durable", () => {
         await markerProcesses("cm-twice"),
       ]);
       expect(await Promise.all(closes)).toEqual([
-        [true, []],
-        [true, []],
+        [undefined, []],
+        [undefined, []],
       ]);
     } finally {
       await mcp.close();
@@ -1075,22 +1343,19 @@ describe("codemode on Durable", () => {
     roots.push(root);
     const started = join(root, "started");
     const child = `${process.execPath} ${FIXTURE} --grandchild --marker=cm-fast-${RUN} --started-file=${started}`;
-    const mcp = servers(
-      {
-        fast: {
-          command: "/bin/sh",
-          args: [
-            "-c",
-            `${child} </dev/null >/dev/null 2>&1 & while [ ! -e ${started} ]; do sleep 0.01; done; exit 0`,
-          ],
-        },
+    const mcp = servers({
+      fast: {
+        command: "/bin/sh",
+        args: [
+          "-c",
+          `${child} </dev/null >/dev/null 2>&1 & while [ ! -e ${started} ]; do sleep 0.01; done; exit 0`,
+        ],
       },
-      300,
-    );
+    });
     try {
       expect(await mcp.tools()).toEqual([]);
       expect(await readFile(started, "utf8")).toBe("started\n");
-      expect(await mcp.close()).toBe(true);
+      await mcp.close();
       expect(await markerProcesses("cm-fast")).toEqual([]);
     } finally {
       for (const [pid] of await markerProcesses("cm-fast"))

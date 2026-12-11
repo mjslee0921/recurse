@@ -1,5 +1,6 @@
 // Unopened history uses Pi's storage and document reader, without a Harness.
 // Read-only handles live for one page; missing or older stores open normally.
+import type { ViewPage } from "../../../shared/conversation_view";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
@@ -21,6 +22,9 @@ import {
 import { ReportDoc } from "../report";
 import { SideDoc } from "../side_conversations";
 import { runtime } from "./load";
+import { modelStep } from "../../../utils";
+
+let reads = 0;
 
 /** A bounded history page, or null when runtime initialization is required. */
 export async function storageView(
@@ -28,7 +32,7 @@ export async function storageView(
   cid: string,
   options: PageOptions,
   files: PublishedFiles,
-): Promise<Record<string, unknown> | null> {
+): Promise<ViewPage | null> {
   const started = performance.now();
   const conv = host.deps.load(cid);
   if (conv === null || !host.owns(conv) || host.deleting(cid))
@@ -53,7 +57,11 @@ export async function storageView(
   };
   host.storageReads.set(path, readers);
   readers.add(read);
-  // Spec: @tla admit {p:path, id:tlaId(read), k:"page"}
+  const params = { r: `page-${++reads}` };
+  let held = true;
+  modelStep("StoreLifecycle", "AdmitRead", path, {
+    params: { ...params, kind: "page" },
+  });
   try {
     const exists = (path: string) =>
       stat(path).catch((error) => {
@@ -88,6 +96,7 @@ export async function storageView(
         throw error;
       });
     if (storage === null) return null;
+    modelStep("StoreLifecycle", "OpenRead", path, { params });
     const session = createSession(storage);
     try {
       const id =
@@ -127,6 +136,7 @@ export async function storageView(
         options,
         files,
       );
+      modelStep("StoreLifecycle", "Read", path, { params });
       host.deps.log("durable_view_storage", {
         cid,
         ...costs,
@@ -134,11 +144,14 @@ export async function storageView(
       });
       return page;
     } finally {
+      // The owner's connection count keeps a rename out until close.
+      held = false;
+      modelStep("StoreLifecycle", "ReleaseRead", path, { params });
       await session.close(context);
     }
   } finally {
     readers.delete(read);
-    // Spec: @tla close {p:path, id:tlaId(read), k:"page"}
+    if (held) modelStep("StoreLifecycle", "ReleaseRead", path, { params });
     if (!readers.size) host.storageReads.delete(path);
     finished.resolve();
   }

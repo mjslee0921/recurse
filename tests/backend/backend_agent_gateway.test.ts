@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
+import { ensureAgentToken } from "../../src/auth/agent_token";
 import { rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { Config } from "../../src/config";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { ReportDoc } from "../../src/agents/durable/report";
 import { buildApp, WebLogSink } from "../../src/web/app";
@@ -37,13 +39,16 @@ test("local agents cannot change operator settings or authentication", async () 
     });
   const snapshot = async () =>
     Promise.all(
-      ["/api/settings/theme", "/api/settings/mcp-servers", "/api/pi/auth"].map(
-        async (path) => {
-          const response = await operator(path);
-          expect(response.status).toBe(200);
-          return response.text();
-        },
-      ),
+      [
+        "/api/settings/theme",
+        "/api/settings/mcp-servers",
+        "/api/pi/auth",
+        "/api/pi/gemini-auth",
+      ].map(async (path) => {
+        const response = await operator(path);
+        expect(response.status).toBe(200);
+        return response.text();
+      }),
     );
   try {
     await until(() => app.instance.lifecycle.readinessSnapshot().ready);
@@ -96,6 +101,12 @@ test("local agents cannot change operator settings or authentication", async () 
           JSON.stringify({ key: "sk-test-blocked" }),
         ],
         ["/api/pi/auth/logout", "POST", undefined],
+        ["/api/pi/gemini-auth/logout", "POST", undefined],
+        [
+          "/api/pi/gemini-auth/api-key",
+          "POST",
+          JSON.stringify({ key: "gemini-test-blocked" }),
+        ],
         ["/logout", "POST", undefined],
         [
           "/api/password",
@@ -122,8 +133,8 @@ test("local agents cannot change operator settings or authentication", async () 
           status: 403,
         });
         expect(response.headers.has("set-cookie")).toBe(false);
-        expect(await snapshot()).toEqual(before);
       }
+      expect(await snapshot()).toEqual(before);
     }
     expect(
       (
@@ -196,7 +207,7 @@ test("local agents cannot change operator settings or authentication", async () 
   }
 });
 
-// Feature: #2805 Live agents manage remote agents through a credential-free, restricted home gateway.
+// Regression: #2805 #3390 remote agent reads preserve operator-only reviewer captures.
 test("agent CLI creates and manages a connected remote agent", async () => {
   const worlds = [appWorld(), appWorld({ password: true })];
   const apps = await Promise.all(
@@ -241,11 +252,12 @@ test("agent CLI creates and manages a connected remote agent", async () => {
   const remote = apps[1]!.instance;
   const homeUrl = servers[0]!.url;
   let caller = "";
+  let callerToken = "";
   const gateway = (path: string, init?: RequestInit) =>
     fetch(homeUrl + "/api/backends/B/" + path, {
       ...init,
       headers: {
-        "x-loopback-token": token,
+        "x-loopback-token": callerToken,
         "x-recurse-agent": caller,
         "x-recurse-bundled-tool": "subagent",
         ...init?.headers,
@@ -277,6 +289,7 @@ test("agent CLI creates and manages a connected remote agent", async () => {
       apps.every((app) => app.instance.lifecycle.readinessSnapshot().ready),
     );
     caller = String((await home.create.create({ title: "Home caller" })).id);
+    callerToken = await ensureAgentToken(worlds[0]!.env.CHAT_DATA_DIR!, caller);
     const connected = await fetch(homeUrl + "/api/backends", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -317,6 +330,8 @@ test("agent CLI creates and manages a connected remote agent", async () => {
       ["pi/auth/login-url", "POST"],
       ["pi/auth/api-key", "POST"],
       ["pi/openrouter-auth/api-key", "POST"],
+      ["pi/gemini-auth/api-key", "POST"],
+      ["pi/gemini-auth/logout", "POST"],
       ["password", "POST"],
       ["backend-keys", "GET"],
       ["backends", "GET"],
@@ -401,49 +416,46 @@ test("agent CLI creates and manages a connected remote agent", async () => {
       "User has taken control",
     );
     const heldState = home.conversations.load(heldId)!;
-    const takeOverCalls = [
-      ["take-over", "taken_over", false],
-      ["pin", "pinned", true],
-    ] as const;
+    const heldFields = {
+      taken_over: heldState.taken_over,
+      muted: heldState.muted,
+      taken_over_order: heldState.taken_over_order,
+    };
+    const heldUrl = `${homeUrl}/api/conversations/${heldId}`;
     for (const markers of [
       [caller],
       ["invalid,marker"],
       [""],
       [caller, caller],
     ]) {
-      for (const [route, key, value] of takeOverCalls) {
-        const headers = new Headers({
-          "x-loopback-token": token,
-          "content-type": "application/json",
-        });
-        for (const marker of markers) headers.append("x-recurse-agent", marker);
-        const denied = await fetch(
-          `${homeUrl}/api/conversations/${heldId}/${route}`,
-          {
-            method: "POST",
-            headers,
-            body: JSON.stringify({ [key]: value }),
-          },
-        );
-        expect(denied.status).toBe(403);
-        expect(home.conversations.load(heldId)).toMatchObject({
-          taken_over: heldState.taken_over,
-          muted: heldState.muted,
-          taken_over_order: heldState.taken_over_order,
-        });
-      }
+      const headers = new Headers({
+        "x-loopback-token": token,
+        "content-type": "application/json",
+      });
+      for (const marker of markers) headers.append("x-recurse-agent", marker);
+      const denied = await fetch(`${heldUrl}/take-over`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ taken_over: false }),
+      });
+      expect(denied.status).toBe(403);
+      expect(home.conversations.load(heldId)).toMatchObject(heldFields);
     }
-    for (const [route, key, value] of takeOverCalls) {
-      const allowed = await fetch(
-        `${homeUrl}/api/conversations/${heldId}/${route}`,
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ [key]: value }),
-        },
-      );
+    const legacyPin = await fetch(`${heldUrl}/pin`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ pinned: false }),
+    });
+    expect(legacyPin.status).toBe(404);
+    expect(home.conversations.load(heldId)).toMatchObject(heldFields);
+    for (const value of [false, true]) {
+      const allowed = await fetch(`${heldUrl}/take-over`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ taken_over: value }),
+      });
       expect(allowed.status).toBe(200);
-      expect(await allowed.json()).toEqual({ id: heldId, [key]: value });
+      expect(await allowed.json()).toEqual({ id: heldId, taken_over: value });
       expect(home.conversations.load(heldId)).toMatchObject({
         taken_over: value,
         muted: value,
@@ -461,9 +473,13 @@ test("agent CLI creates and manages a connected remote agent", async () => {
         pinned: value,
       });
     }
-    fixture.faux.setResponses([
-      fauxAssistantMessage("Top-level operator reply"),
-    ]);
+    await until(
+      async () =>
+        home.durable.metadata(caller).status === "idle" &&
+        JSON.stringify(await home.durable.prompt(caller)).includes(
+          "User has returned control",
+        ),
+    );
     const sibling = await cli(
       "create",
       "--sibling",
@@ -472,19 +488,8 @@ test("agent CLI creates and manages a connected remote agent", async () => {
       "Operator sibling",
       "Answer the operator",
     );
-    expect(sibling).toMatchObject({ code: 0, stderr: "" });
-    const siblingId = sibling.stdout.match(/[a-f0-9]{12}/)![0];
-    await until(async () =>
-      JSON.stringify(await home.durable.view(siblingId)).includes(
-        "Top-level operator reply",
-      ),
-    );
-    expect(home.conversations.load(siblingId)).toMatchObject({
-      parent: null,
-      taken_over: true,
-      muted: true,
-      taken_over_order: expect.any(String),
-    });
+    expect(sibling.code).toBe(1);
+    expect(sibling.stderr).toContain("Only a subagent can be taken over");
     fixture.faux.setResponses([fauxAssistantMessage("Remote gateway reply")]);
     const created = await cli(
       "create",
@@ -493,7 +498,7 @@ test("agent CLI creates and manages a connected remote agent", async () => {
       "--title",
       "Remote worker",
       "--effort",
-      "2",
+      "6",
       "Answer from the remote instance",
     );
     expect(created).toMatchObject({ code: 0 });
@@ -531,6 +536,19 @@ test("agent CLI creates and manages a connected remote agent", async () => {
         })
       ).status,
     ).toBe(403);
+    const spoofedLocal = await fetch(`${servers[1]!.url}/api/${v1}/messages`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${remoteKey.key}`,
+        "content-type": "application/json",
+        "x-recurse-agent": cid,
+      },
+      body: JSON.stringify({ text: "backend key with a local agent marker" }),
+    });
+    expect(spoofedLocal.status).toBe(403);
+    expect(await spoofedLocal.json()).toMatchObject({
+      detail: "sender agent is unavailable",
+    });
     for (const [text, headers, expected] of [
       ["proxied v1", null, `${caller}@`],
       [
@@ -542,11 +560,7 @@ test("agent CLI creates and manages a connected remote agent", async () => {
         },
         `${caller}@home-agent`,
       ],
-      [
-        "unmarked v1",
-        { authorization: `Bearer ${remoteKey.key}`, "x-recurse-agent": cid },
-        null,
-      ],
+      ["unmarked v1", { authorization: `Bearer ${remoteKey.key}` }, null],
     ] as const) {
       await until(() => remote.durable.metadata(cid).status === "idle");
       fixture.faux.setResponses([fauxAssistantMessage(`reply to ${text}`)]);
@@ -577,8 +591,8 @@ test("agent CLI creates and manages a connected remote agent", async () => {
     const stored = remote.conversations.load(cid)!;
     expect(stored.parent).toBeNull();
     expect(stored.workdir).toBe(worlds[1]!.env.CHAT_REPO_URL);
-    expect(stored.level).toBe(2);
-    expect(remote.durable.safetyReviewOff(cid)).toBe(false);
+    expect(stored.level).toBe(6);
+    expect(remote.durable.safetyOffActive(cid)).toBe(false);
     expect(home.conversations.load(cid)).toBeNull();
     for (const args of [
       ["tail", target!],
@@ -612,7 +626,115 @@ test("agent CLI creates and manages a connected remote agent", async () => {
         },
       );
       expect(toggled.status).toBe(status);
-      expect(remote.durable.safetyReviewOff(cid)).toBe(reviewOff);
+      expect(remote.durable.safetyOffActive(cid)).toBe(reviewOff);
+    }
+    const reviewModel = provider.models!.getModel("faux", "faux-1")!;
+    const reviewConfig = new Config({
+      env: worlds[1]!.env,
+      authenticatedProviders: () => [reviewModel.provider],
+      storedCustomProviders: () => [reviewModel.provider],
+    });
+    await reviewConfig.models.setPiModelList([
+      {
+        provider: reviewModel.provider,
+        id: reviewModel.id,
+        name: reviewModel.name,
+        context_window: reviewModel.contextWindow,
+        file_provider: true,
+      },
+    ]);
+    await reviewConfig.levels.setEffortLevel(
+      1,
+      `${reviewModel.provider}/${reviewModel.id}`,
+      "low",
+    );
+    Object.assign(
+      (remote.durable as unknown as { deps: DurableHostDeps }).deps,
+      {
+        config: reviewConfig,
+      },
+    );
+    fixture.faux.setResponses([
+      fauxAssistantMessage(
+        [
+          fauxToolCall("bash", {
+            command: "printf reviewed > review-proof.txt",
+          }),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage("OK"),
+      fauxAssistantMessage("Review capture ready"),
+    ]);
+    await remote.delivery.deliver(cid, "Create review-proof.txt.", {
+      origin: "operator",
+    });
+    const { reviewCaptures } = await remote.durable.open(cid);
+    await until(
+      async () =>
+        (await reviewCaptures.latest(cid))?.json.includes(
+          "review-proof.txt",
+        ) === true,
+    );
+    await until(async () =>
+      JSON.stringify(await remote.durable.view(cid)).includes(
+        "Review capture ready",
+      ),
+    );
+    const promptPath = `conversations/${cid}/prompt`;
+    const operatorPrompt = await fetch(
+      `${homeUrl}/api/backends/B/${promptPath}`,
+    );
+    expect(operatorPrompt.status).toBe(200);
+    const fullPrompt = (await operatorPrompt.json()) as {
+      request: unknown;
+      safety_review: { context: unknown; reply: { content: unknown } };
+    };
+    expect(JSON.stringify(fullPrompt.safety_review.context)).toContain(
+      "review-proof.txt",
+    );
+    expect(fullPrompt.safety_review.reply.content).toEqual([
+      { type: "text", text: "OK" },
+    ]);
+    const remoteLogin = await fetch(`${servers[1]!.url}/login`, {
+      method: "POST",
+      redirect: "manual",
+      body: new URLSearchParams({ password: PASSWORD }),
+    });
+    expect(remoteLogin.status).toBe(303);
+    const remoteCookie = remoteLogin.headers.get("set-cookie")!.split(";")[0]!;
+    const keyedPrompt = await fetch(`${servers[1]!.url}/api/${promptPath}`, {
+      headers: { authorization: `Bearer ${remoteKey.key}` },
+    });
+    expect(keyedPrompt.status).toBe(200);
+    expect(
+      ((await keyedPrompt.json()) as { safety_review: unknown }).safety_review,
+    ).toEqual(fullPrompt.safety_review);
+    for (const response of [
+      await gateway(promptPath),
+      await fetch(`${homeUrl}/api/backends/B/${promptPath}`, {
+        headers: { "x-recurse-agent": "" },
+      }),
+      await fetch(`${servers[1]!.url}/api/${promptPath}`, {
+        headers: { cookie: remoteCookie, "x-recurse-agent": cid },
+      }),
+      await fetch(`${servers[1]!.url}/api/${promptPath}`, {
+        headers: {
+          authorization: `Bearer ${remoteKey.key}`,
+          "x-recurse-agent-caller": caller,
+        },
+      }),
+      await fetch(`${servers[1]!.url}/api/${promptPath}`, {
+        headers: {
+          authorization: `Bearer ${remoteKey.key}`,
+          "x-recurse-agent": "",
+        },
+      }),
+    ]) {
+      expect(response.status).toBe(200);
+      const visible = (await response.json()) as Record<string, unknown>;
+      expect(visible).not.toHaveProperty("safety_review");
+      expect(visible.request).toEqual(fullPrompt.request);
     }
     const streams: {
       controller: AbortController;
@@ -657,19 +779,9 @@ test("agent CLI creates and manages a connected remote agent", async () => {
     expect(JSON.stringify(await remote.durable.view(cid))).not.toContain(
       "Must be interrupted",
     );
-    await remote.create.setTakenOver(cid, true);
-    expect((await cli("rm", target!)).code).not.toBe(0);
-    expect(remote.conversations.load(cid)!.taken_over).toBe(true);
-    expect(
-      (
-        await gateway(`conversations/${cid}/take-over`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ taken_over: false }),
-        })
-      ).status,
-    ).toBe(403);
-    await remote.create.setTakenOver(cid, false);
+    await expect(remote.create.setTakenOver(cid, true)).rejects.toThrow(
+      "only a subagent can be taken over",
+    );
     const child = await remote.create.create({
       parent: cid,
       title: "Operator child",
@@ -678,6 +790,15 @@ test("agent CLI creates and manages a connected remote agent", async () => {
     expect((await cli("rm", target!)).code).not.toBe(0);
     expect(remote.conversations.load(cid)!.status).not.toBe("deleting");
     expect(remote.conversations.load(String(child.id))!.taken_over).toBe(true);
+    expect(
+      (
+        await gateway(`conversations/${child.id}/take-over`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ taken_over: false }),
+        })
+      ).status,
+    ).toBe(403);
     await remote.create.setTakenOver(String(child.id), false);
     const removed = await cli("rm", target!);
     expect(removed.code).toBe(0);
@@ -693,7 +814,7 @@ test("agent CLI creates and manages a connected remote agent", async () => {
     await operatorOpen.body?.cancel();
     const open = await fetch(homeUrl + "/api/backends/Open/tree", {
       headers: {
-        "x-loopback-token": token,
+        "x-loopback-token": callerToken,
         "x-recurse-agent": caller,
         "x-recurse-bundled-tool": "subagent",
       },

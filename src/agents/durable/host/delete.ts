@@ -3,8 +3,10 @@
 // archived and retired; a failed or slow close defers retirement to a retry.
 // A side conversation's fork is withdrawn from its parent's Harness.
 import { join } from "node:path";
-import { retirePath } from "../../../utils/trash_sweep";
-import type { DurableHost } from "../host.ts";
+import { retirePath } from "../../../utils/trash-sweep";
+import { revokeAgentToken } from "../../../auth/agent_token/index.ts";
+import { modelStep } from "../../../utils";
+import type { DurableHost } from "./host.ts";
 import { closeHarness } from "./close.ts";
 import type { Opened } from "./open.ts";
 import { runtime } from "./load.ts";
@@ -20,7 +22,6 @@ export async function retire(
   host.viewChanged(cid);
   const parent = host.deps.load(cid, ["side_of"])?.side_of;
   if (typeof parent === "string") return retireSide(host, cid, parent);
-  // Spec: @tla fence tlaDeleted(host,cid)
   const opened = host.opened.get(cid);
   if (opened === undefined && !host.owns(host.deps.load(cid, ["backend"])))
     return true;
@@ -54,12 +55,19 @@ export async function retire(
   host.opened.delete(cid);
   host.retiring.delete(cid);
   host.clears.delete(cid);
+  await revokeAgentToken(host.deps.dataDir, cid).catch((error) =>
+    host.deps.log("agent_token_revoke_failed", { cid, error: String(error) }),
+  );
+  host.environments?.reap(cid);
   const key = host.deps.load(cid, ["tmp_key"])?.tmp_key;
   return host.keepStore(
     cid,
     "reap",
     typeof key === "string" ? key : undefined,
-    () => retireStore(host, cid),
+    () => {
+      modelStep("StoreLifecycle", "Retire", host.storagePath(cid));
+      return retireStore(host, cid);
+    },
   );
 }
 
@@ -94,7 +102,8 @@ async function retireSide(
 
 async function retireStore(host: DurableHost, cid: string): Promise<boolean> {
   try {
-    // Spec: @tla rename {paths:[host.storagePath(cid)]}
+    // Revoke first, so the retired folder never carries a usable token.
+    await revokeAgentToken(host.deps.dataDir, cid);
     await retirePath(
       join(host.deps.dataDir, "conversations", cid),
       host.deps.trashDir,
@@ -125,4 +134,5 @@ export async function forgetFork(
     main.owners.delete(String(fork.conversation));
   }
   main.captures.forget(cid);
+  main.reviewCaptures.forget(cid);
 }

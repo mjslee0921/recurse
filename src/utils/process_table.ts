@@ -6,10 +6,11 @@ import { dlopen, FFIType, ptr } from "bun:ffi";
 import fs from "node:fs";
 import { opendir, readFile, readdir, stat } from "node:fs/promises";
 import { errno } from "./libc";
+import { slowSpan } from "../observability/slow-span";
 
 export const PROC = "/proc";
 export const BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id";
-export type ProcFile = "stat" | "comm" | "environ";
+type ProcFile = "stat" | "comm" | "environ";
 
 const { i32, u32, u64, ptr: pointer } = FFIType;
 const mac =
@@ -30,8 +31,6 @@ const mac =
     : null;
 /** Whether this host answers process identity (Linux, or macOS on arm64). */
 export const HAS_PROCESS_TABLE = process.platform === "linux" || mac !== null;
-/** Whether macOS answers /proc reads here instead of the filesystem. */
-export const PROCESS_TABLE_EMULATED = mac !== null;
 const PROC_PIDT_SHORTBSDINFO = 13;
 const PROC_PIDUNIQIDENTIFIERINFO = 17;
 const STATES = ["?", "R", "R", "S", "T", "Z"];
@@ -141,24 +140,9 @@ export async function procText(
   return readFile(`${root}/${pid}/${file}`, encoding);
 }
 
-export function procTextSync(
-  pid: number | string,
-  file: ProcFile,
-  root = PROC,
-): string {
-  if (emulated(root)) return macText(Number(pid), file);
-  // oxlint-disable-next-line no-restricted-properties -- known: main-thread process identity/safety probes still use synchronous procfs helpers
-  return fs.readFileSync(`${root}/${pid}/${file}`, "utf8");
-}
-
 /** Entry names of `root`; on macOS, every pid above 0, as in procfs. */
 export async function procIds(root = PROC): Promise<string[]> {
   return emulated(root) ? macIds() : readdir(root);
-}
-
-export function procIdsSync(root = PROC): string[] {
-  // oxlint-disable-next-line no-restricted-properties -- known: main-thread process identity/safety probes still use synchronous procfs helpers
-  return emulated(root) ? macIds() : fs.readdirSync(root);
 }
 
 /** Names under `root`, streamed on Linux; on macOS, every pid. */
@@ -184,21 +168,13 @@ export async function procEntry(root = PROC, pid?: number): Promise<void> {
   if (pid !== undefined) macStat(pid);
 }
 
-export function procEntryExists(pid: number | string, root = PROC): boolean {
-  // oxlint-disable-next-line no-restricted-properties -- known: main-thread process identity/safety probes still use synchronous procfs helpers
-  if (!emulated(root)) return fs.existsSync(`${root}/${pid}`);
-  try {
-    macStat(Number(pid));
-    return true;
-  } catch (error) {
-    return (error as { code?: string }).code !== "ENOENT";
-  }
-}
-
 /** The kernel boot id: Linux boot_id, macOS kern.bootsessionuuid. */
-export function bootIdTextSync(path = BOOT_ID_PATH): string {
-  // oxlint-disable-next-line no-restricted-properties -- known: main-thread process identity/safety probes still use synchronous procfs helpers
-  if (!mac || path !== BOOT_ID_PATH) return fs.readFileSync(path, "utf8");
+function bootIdTextSync(path = BOOT_ID_PATH): string {
+  if (!mac || path !== BOOT_ID_PATH)
+    return slowSpan("boot_identity_read_sync", undefined, () =>
+      // oxlint-disable-next-line no-restricted-properties -- known: main-thread process identity/safety probes still use synchronous procfs helpers
+      fs.readFileSync(path, "utf8"),
+    );
   const name = new TextEncoder().encode("kern.bootsessionuuid\0");
   const buffer = new Uint8Array(64);
   const length = new BigUint64Array([64n]);

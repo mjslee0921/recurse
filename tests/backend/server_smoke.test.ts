@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { captureFixture } from "./fixture_subprocess";
 import { groupMembers, expectGroupGone } from "./pi_real_support";
-import { AgentStore } from "../../src/agents/agent_store";
+import { AgentStore } from "../../src/agents/storage/agent_store";
 
 const REPO = join(import.meta.dir, "..", "..");
 const PASSWORD = "smoke-test-password-1";
@@ -65,8 +65,7 @@ function checkout(scope = root): string {
     cpSync(join(REPO, "web", file), join(dir, "web", file), {
       recursive: true,
     });
-  for (const linked of ["node_modules"])
-    symlinkSync(join(REPO, linked), join(dir, linked));
+  symlinkSync(join(REPO, "node_modules"), join(dir, "node_modules"));
   return dir;
 }
 
@@ -334,11 +333,19 @@ test("bun src/server.ts: check, login, create, send, view, SSE, stop, SIGTERM", 
       pgid,
       "pi_auth.worker",
     );
-    expect(searchGroups).toHaveLength(1);
-    searchPgid = searchGroups[0]!;
-    expect(await readFile(`/proc/${searchPgid}/cmdline`, "utf8")).toContain(
-      join(dir, "src/extensions/extra/fff/fff_thread.worker.ts"),
+    const workerPath = join(
+      dir,
+      "src/extensions/extra/fff/fff_thread.worker.ts",
     );
+    const searchWorkers: number[] = [];
+    for (const group of searchGroups) {
+      const cmd = await readFile(`/proc/${group}/cmdline`, "utf8").catch(
+        () => "",
+      );
+      if (cmd.includes(workerPath)) searchWorkers.push(group);
+    }
+    expect(searchWorkers).toHaveLength(1);
+    searchPgid = searchWorkers[0]!;
 
     const roots = [env.CHAT_DATA_DIR!, env.RECURSE_HOME!, env.HOME!];
     let before = await digest(roots);
@@ -507,7 +514,7 @@ test("first messages report malformed and unavailable stored models", async () =
       if (models[index]) expect(error).toContain(models[index]!);
       else expect(error).toContain("No model");
       expect(error).toContain("effort level");
-      expect(error).toContain("Settings > Effort ladder");
+      expect(error).toContain("update the ladder in Settings");
       expect(error).not.toContain("durable");
     }
     const repaired = await api(`/api/conversations/${agents[0]}/model`, {

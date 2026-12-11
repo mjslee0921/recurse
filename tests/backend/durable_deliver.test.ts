@@ -1,3 +1,4 @@
+import type { ViewPage } from "../../src/shared/conversation_view";
 import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { Database } from "bun:sqlite";
 
@@ -16,14 +17,21 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   createModels,
+  createAssistantMessageEventStream,
   fauxAssistantMessage,
+  fauxThinking,
   fauxToolCall,
   fauxProvider,
+  type AssistantMessageEventStream,
   type FauxResponseStep,
 } from "@earendil-works/pi-ai";
 import { createRegistry, Harness, LiveDoc } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
-import { DurableHost } from "../../src/agents/durable/host.ts";
+import { DurableHost } from "../../src/agents/durable/host";
+import {
+  DurableViews,
+  type ViewConversation,
+} from "../../src/agents/durable/durable_rows.ts";
 import type { DurableReport } from "../../src/agents/durable/report.ts";
 import {
   openWorkerSqliteStorage,
@@ -76,7 +84,7 @@ function hostOn(
 const heldAnswer = (text: string) => held(fauxAssistantMessage(text));
 
 const blocks = async (host: DurableHost, cid = "c1") =>
-  (await host.view(cid, { limit: 50 })).blocks as Rec[];
+  (await host.view(cid, { limit: 50 })).blocks;
 
 const userTexts = async (host: DurableHost) =>
   (await blocks(host)).filter((b) => b.role === "user").map((b) => b.text);
@@ -102,6 +110,104 @@ async function requestUsers(host: DurableHost): Promise<string[]> {
     );
 }
 
+// Regression: #3338 a stored thought must replace its captured live generation.
+test("a commit during a view read keeps one thinking step", async () => {
+  const next = heldAnswer("Finished.");
+  const thought = "Inspect the sample before running the command.";
+  const { host, faux, models } = hostOn(world(), [
+    fauxAssistantMessage(
+      [
+        fauxThinking(thought),
+        fauxToolCall("bash", { command: "printf sample" }),
+      ],
+      { stopReason: "toolUse" },
+    ),
+    next.step,
+  ]);
+  const complete = Promise.withResolvers<void>();
+  const commit = Promise.withResolvers<void>();
+  const captured = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let paused = false;
+  const pause = (source: AssistantMessageEventStream) => {
+    const stream = createAssistantMessageEventStream();
+    void (async () => {
+      for await (const event of source) {
+        if (event.type === "done" && !paused) {
+          paused = true;
+          complete.resolve();
+          await commit.promise;
+        }
+        stream.push(event);
+      }
+      stream.end(await source.result());
+    })();
+    return stream;
+  };
+  models.setProvider({
+    ...faux.provider,
+    stream: (...args) => pause(faux.provider.stream(...args)),
+    streamSimple: (...args) => pause(faux.provider.streamSimple(...args)),
+  });
+  let reading: Promise<ViewPage> | undefined;
+  try {
+    await host.send("c1", "Inspect and run the sample.", "sample");
+    await complete.promise;
+    await until(async () => {
+      const live = await host.live("c1");
+      return (
+        live?.generation?.message?.content.some(
+          (part) => part.type === "toolCall",
+        ) === true
+      );
+    });
+    const opened = await host.open("c1");
+    const conversation: ViewConversation = {
+      id: opened.conversation.id,
+      entries: async (...args) => {
+        captured.resolve();
+        await resume.promise;
+        return opened.conversation.entries(...args);
+      },
+    };
+    const views = new DurableViews();
+    reading = views.page(
+      "c1",
+      opened.harness,
+      conversation,
+      context,
+      {},
+      {
+        limit: 50,
+      },
+    );
+    await captured.promise;
+    commit.resolve();
+    await next.started;
+    const stored = (await blocks(host)).find(
+      (row) => row.role === "assistant" && row.has_thinking,
+    )!;
+    expect(await host.thinking("c1", Number(stored.offset))).toEqual({
+      text: thought,
+      live: false,
+    });
+    resume.resolve();
+    const mixed = (await reading!).blocks;
+    expect(
+      mixed.filter((row) => row.role === "assistant").map((row) => row.id),
+    ).toEqual([stored.id]);
+    expect(
+      mixed.filter((row) => row.kind === "tool_call").map((row) => row.offset),
+    ).toEqual([stored.offset]);
+  } finally {
+    commit.resolve();
+    resume.resolve();
+    next.release();
+    await reading?.catch(() => undefined);
+    await host.close();
+  }
+});
+
 // Regression: #3055 cold page connections close before clear and shutdown.
 test("view session identity follows Durable storage across clear", async () => {
   let { host } = hostOn(world(), [
@@ -115,7 +221,7 @@ test("view session identity follows Durable storage across clear", async () => {
     await host.send("c1", "first", "r1");
     await until(idle(host));
     const before = await host.view("c1");
-    expect((await host.view("c1")).session).toBe(before.session);
+    expect((await host.view("c1")).session).toBe(before.session!);
     const deps = host.deps;
     await host.close();
     const identity = statSync(host.storagePath("c1"));
@@ -155,7 +261,7 @@ test("view session identity follows Durable storage across clear", async () => {
       holders: [{ cid: "c1", page: "latest", held_ms: expect.any(Number) }],
     });
     heldPage.release();
-    expect((await pending).session).toBe(before.session);
+    expect((await pending).session).toBe(before.session!);
     await archiving.promise;
     const searching = host.messageSearch.sync(host.searchTarget("c1"));
     await searchWaiting.promise;
@@ -169,7 +275,7 @@ test("view session identity follows Durable storage across clear", async () => {
     expect(cleared.blocks).toEqual([]);
     await host.send("c1", "second", "r2");
     await until(idle(host));
-    expect((await host.view("c1")).session).toBe(cleared.session);
+    expect((await host.view("c1")).session).toBe(cleared.session!);
     expect(await assistantTexts(host)).toEqual(["after clear"]);
     const coldDeps = host.deps;
     await host.close();
@@ -195,7 +301,7 @@ test("view session identity follows Durable storage across clear", async () => {
     foreign.exec("ROLLBACK");
     foreign.close();
     foreign = undefined;
-    expect((await finishing).session).toBe(cleared.session);
+    expect((await finishing).session).toBe(cleared.session!);
     await closing;
     expect(descriptors(current)).toEqual([]);
   } finally {
@@ -401,7 +507,7 @@ describe("Stop", () => {
     await worker.close();
     const b = hostOn(w, [fauxAssistantMessage("second answer")]);
     try {
-      await b.host.open("c1");
+      await b.host.openLive();
       await until(async () =>
         (await assistantTexts(b.host)).includes("second answer"),
       );
@@ -544,7 +650,7 @@ describe("clear", () => {
     ]);
     try {
       expect(b.host.metadata("c1").pending_actions).toEqual([]);
-      await b.host.open("c1");
+      await b.host.openLive();
       await until(async () => (await assistantTexts(b.host)).includes("fresh"));
       expect(await userTexts(b.host)).toEqual(["after clear"]);
       expect(b.host.metadata("c1").pending_actions).toEqual([]);
@@ -699,7 +805,7 @@ describe("model changes apply when no run is going (D2)", () => {
       await until(() => logs.some((e) => e.endsWith("sync_failed")));
       const refused = await host.send("c1", "sixth", "r6").catch((e) => e);
       expect(String(refused)).toContain(
-        "Model meta/muse-1 is unavailable. Pick another effort level in the model picker, or fix its model in Settings > Effort ladder.",
+        "Model meta/muse-1 is unavailable. Pick an effort level again in the model picker. If needed, update the ladder in Settings first.",
       );
       expect(seen).toHaveLength(5);
       settings.value = ["faux/faux-1", "medium"];
@@ -721,7 +827,7 @@ describe("model changes apply when no run is going (D2)", () => {
       const { id, error } = host.metadata("c1").pending[0]!;
       expect(id).toBe("r8");
       expect(error).toBe(
-        "Model meta/muse-1 is unavailable. Pick another effort level in the model picker, or fix its model in Settings > Effort ladder.",
+        "Model meta/muse-1 is unavailable. Pick an effort level again in the model picker. If needed, update the ladder in Settings first.",
       );
       expect(await host.cancel("c1", "r8b")).toBe(true);
       await until(() => host.metadata("c1").pending.length === 1);
@@ -904,10 +1010,15 @@ describe("reports", () => {
       await (await host.open("c1")).reporter?.kick();
       await until(idle(host));
       expect(
-        reports.map(({ key, ...rest }) => [key.split("-").length, rest]),
+        reports.map(({ key, replyAt, ...rest }) => [
+          key.split("-").length,
+          typeof replyAt,
+          rest,
+        ]),
       ).toEqual([
         [
           4,
+          "number",
           {
             requestId: "op:operator::k1",
             received: ["op:agent:p1:k2"],
@@ -921,6 +1032,7 @@ describe("reports", () => {
         ],
         [
           4,
+          "number",
           {
             requestId: "op:operator::k3",
             received: [],

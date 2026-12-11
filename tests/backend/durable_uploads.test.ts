@@ -123,7 +123,10 @@ test("queued attachment content survives shutdown before the queued request star
       instance.turnPrep.uploadParts(
         text,
         id,
-        collectionSnapshot(instance.conversations.load(id)!, instance.config),
+        collectionSnapshot(
+          instance.conversations.load(id)!,
+          instance.config.paths,
+        ),
         ids,
       ),
   };
@@ -180,7 +183,7 @@ test("queued attachment content survives shutdown before the queued request star
         .query(
           "SELECT content FROM document_revisions r JOIN documents d ON r.document_id = d.id WHERE d.kind = ?",
         )
-        .all(JSON.stringify("pi.inbox")),
+        .all("pi.inbox"),
     );
     db.close();
     expect(stored).not.toContain(Buffer.from(original).toString("base64"));
@@ -244,7 +247,7 @@ test("a Durable conversation created after startup can publish from its first tu
     await writeFile(join(world.root, "report.txt"), "published text\n");
     const { collection } = collectionSnapshot(
       instance.conversations.load(cid)!,
-      instance.config,
+      instance.config.paths,
     )!;
     const item = await registerFile(
       collection,
@@ -255,8 +258,58 @@ test("a Durable conversation created after startup can publish from its first tu
       world.root,
       { manyPerCall: true },
     );
-    expect([item.name, item.size]).toEqual(["report.txt", 15]);
+    expect([item.name, item.path]).toEqual([
+      "report.txt",
+      join(world.root, "report.txt"),
+    ]);
   } finally {
+    await world.close();
+  }
+});
+
+// Regression: #3853 a reap waited 5 s on an open stuck behind its guards, then deferred
+test("an open that reaches the upload guard while a reap holds it fails at once, so the reap finishes", async () => {
+  const world = await switchoverWorld();
+  const { instance } = world;
+  const { conversations } = instance;
+  const cid = "reaped-while-opening";
+  const save = conversations.save;
+  const { agentTemp } = instance;
+  const tempPath = agentTemp.agentTempPath;
+  const gate = Promise.withResolvers<void>();
+  let opening: Promise<unknown> | undefined;
+  try {
+    await instance.start();
+    await until(() => instance.lifecycle.readinessSnapshot().ready);
+    await conversations.save({
+      id: cid,
+      backend: "durable",
+      model: "recurse-test/scripted",
+      effort: "off",
+      workdir: world.root,
+      title: cid,
+      status: "idle",
+      tmp_key: "20261011-agent-reaped",
+    });
+    agentTemp.agentTempPath = async (conv) => {
+      if (conv.id === cid) await gate.promise;
+      return tempPath.call(agentTemp, conv);
+    };
+    conversations.save = ((...args: Parameters<typeof save>) => {
+      if (args[0].id === cid && args[0].reap_deferred && !opening)
+        opening = instance.durable.open(cid).catch((error: unknown) => error);
+      if (args[0].reap_deferred_reason === "agent deletion started")
+        gate.resolve();
+      return save.apply(conversations, args);
+    }) as typeof save;
+    await instance.reap.requestReap(cid, null);
+    await until(() => conversations.load(cid) === null);
+    expect(opening).toBeDefined();
+    expect(String(await opening)).toContain("conversation is being deleted");
+  } finally {
+    conversations.save = save;
+    agentTemp.agentTempPath = tempPath;
+    gate.resolve();
     await world.close();
   }
 });

@@ -14,24 +14,29 @@ import {
   logEvent,
   type RuntimeLogger,
 } from "../observability/runtime_logging";
-import { jsonObjectBody } from "./request_body";
+import { requireBackendOperator } from "./backends";
+import { apiBody } from "./request";
+export { secureCookie } from "./request_auth";
 import {
-  clientIp,
   htmlResponse,
   LOGIN_PASSWORD_MAX_CHARS,
+  requireCurrentSession,
+  secureCookie,
   sessionCookie,
+  throttleKey,
   type LoginThrottle,
 } from "./request_auth";
 import {
   HttpError,
   jsonResponse,
+  sendReply,
   unquote,
   type Exchange,
   type Router,
 } from "./router";
 
-export const FORM_MAX_FIELDS = 1000;
-export const PASSWORD_MIN_CHARS = 12;
+const FORM_MAX_FIELDS = 1000;
+const PASSWORD_MIN_CHARS = 12;
 
 export interface LoginDeps {
   readonly operator: OperatorAuth;
@@ -67,14 +72,20 @@ export function parseUrlencoded(body: Uint8Array): Map<string, string> {
 }
 
 /** FastAPI `password: str = Form("")`. */
-async function formPassword(ex: Exchange): Promise<string> {
+async function formFields(
+  ex: Exchange,
+): Promise<{ password: string; code: string }> {
   const type = (ex.request.headers.get("content-type") ?? "")
     .split(";")[0]!
     .trim()
     .toLowerCase();
   if (type === "application/x-www-form-urlencoded") {
     const body = new Uint8Array(await ex.request.arrayBuffer());
-    return parseUrlencoded(body).get("password") ?? "";
+    const fields = parseUrlencoded(body);
+    return {
+      password: fields.get("password") ?? "",
+      code: fields.get("code") ?? "",
+    };
   }
   if (type === "multipart/form-data") {
     let form: FormData;
@@ -94,27 +105,15 @@ async function formPassword(ex: Exchange): Promise<string> {
           msg: "Input should be a valid string",
         },
       ]);
-    return value ?? "";
+    const code = form.getAll("code").at(-1);
+    return {
+      password: value ?? "",
+      code: typeof code === "string" ? code : "",
+    };
   }
 
   await ex.request.arrayBuffer();
-  return "";
-}
-
-/** FastAPI `body: dict`: the parsed JSON object, or its 422/400 answer. */
-export async function jsonDictBody(
-  ex: Exchange,
-): Promise<Record<string, unknown>>;
-/** FastAPI `body: dict | None = None`: an absent or null body is null. */
-export async function jsonDictBody(
-  ex: Exchange,
-  required: false,
-): Promise<Record<string, unknown> | null>;
-export async function jsonDictBody(
-  ex: Exchange,
-  required = true,
-): Promise<Record<string, unknown> | null> {
-  return jsonObjectBody(ex, required);
+  return { password: "", code: "" };
 }
 
 /** Python truthiness of a parsed JSON value. */
@@ -141,30 +140,12 @@ function requireStr(value: unknown): string {
   return value;
 }
 
-function secureCookie(ex: Exchange): boolean {
-  return (
-    ex.tailscaleSocket === true ||
-    ex.scheme !== "http" ||
-    !ex.request.headers.get("origin")?.startsWith("http://") ||
-    [...ex.request.headers.keys()].some(
-      (name) =>
-        name === "forwarded" ||
-        name.startsWith("x-forwarded-") ||
-        name === "front-end-https" ||
-        name === "x-url-scheme",
-    )
-  );
-}
-
 export function sessionCookieHeader(token: string, secure = true): string {
   return `${COOKIE_NAME}=${token}; HttpOnly; Max-Age=${COOKIE_DAYS * 86400}; Path=/; SameSite=lax${secure ? "; Secure" : ""}`;
 }
 
 /** Starlette's delete_cookie: `expires=0` renders as the current time. */
-export function clearCookieHeader(
-  now: Date = new Date(),
-  secure = true,
-): string {
+function clearCookieHeader(now: Date = new Date(), secure = true): string {
   return `${COOKIE_NAME}=""; expires=${now.toUTCString()}; HttpOnly; Max-Age=0; Path=/; SameSite=lax${secure ? "; Secure" : ""}`;
 }
 
@@ -179,34 +160,56 @@ export function registerLoginRoutes(router: Router, deps: LoginDeps): void {
   const sleep = deps.sleep ?? ((seconds: number) => Bun.sleep(seconds * 1000));
   const { operator, throttle } = deps;
 
+  router.api("GET /api/settings/sign-in", async (ex) => {
+    requireBackendOperator(ex);
+    const login = ex.state.operator_login;
+    return sendReply(
+      ex,
+      { proxy_login: typeof login === "string" ? login : null },
+      (data) => jsonResponse(data, 200, { "cache-control": "no-store" }),
+    );
+  });
+
   router.post("/login", async (ex) => {
-    const password = await formPassword(ex);
+    const { password, code } = await formFields(ex);
     if (!(await operator.enabled())) return redirectHome();
-    const ip = clientIp(ex.request.headers, ex.client);
-    const wait = throttle.retryAfter(ip);
-    if (wait > 0) {
+    const ip = throttleKey(ex);
+    const locked = async () => {
+      const wait = throttle.retryAfter(ip);
+      if (wait <= 0) return null;
       const secs = Math.trunc(wait) + 1;
       return htmlResponse(
         await operator.loginPage(`Too many attempts — try again in ${secs}s`),
         429,
         { "retry-after": String(secs) },
       );
-    }
+    };
+    const refused = await locked();
+    if (refused) return refused;
     await sleep(0.5);
-    const tooLong = codePoints(password) > LOGIN_PASSWORD_MAX_CHARS;
-    if (tooLong || !(await operator.verifyPassword(password))) {
-      throttle.recordFail(ip);
-      return htmlResponse(
-        await operator.loginPage("Wrong password", tooLong ? "" : password),
-        401,
-      );
-    }
-    throttle.recordSuccess(ip);
-    return redirectHome({
-      "set-cookie": sessionCookieHeader(
-        await operator.makeToken(),
-        secureCookie(ex),
-      ),
+    return operator.withPasswordLock(async () => {
+      const refused = await locked();
+      if (refused) return refused;
+      const twoFactor = await operator.twoFactorEnabled();
+      const tooLong = codePoints(password) > LOGIN_PASSWORD_MAX_CHARS;
+      const token =
+        tooLong || (twoFactor && code.length > 64)
+          ? null
+          : await operator.signIn(password, twoFactor ? code : "");
+      if (!token) {
+        throttle.recordFail(ip);
+        return htmlResponse(
+          await operator.loginPage(
+            twoFactor ? "Wrong password or code" : "Wrong password",
+            tooLong || twoFactor ? "" : password,
+          ),
+          401,
+        );
+      }
+      throttle.recordSuccess(ip);
+      return redirectHome({
+        "set-cookie": sessionCookieHeader(token, secureCookie(ex)),
+      });
     });
   });
 
@@ -221,14 +224,15 @@ export function registerLoginRoutes(router: Router, deps: LoginDeps): void {
     return response;
   });
 
-  router.post("/api/password", async (ex) => {
-    const body = await jsonDictBody(ex);
+  router.api("POST /api/password", async (ex) => {
+    const body = await apiBody(ex);
     const change = async () => {
+      await requireCurrentSession(ex, operator);
       if (!(await operator.enabled()))
         throw new HttpError(503, "authentication not configured");
       const current = truthy(body.current) ? body.current : "";
       const next = truthy(body.new) ? body.new : "";
-      const ip = clientIp(ex.request.headers, ex.client);
+      const ip = throttleKey(ex);
       const wait = throttle.retryAfter(ip);
       if (wait > 0)
         throw new HttpError(
@@ -259,15 +263,13 @@ export function registerLoginRoutes(router: Router, deps: LoginDeps): void {
         // Invariant: Log failures never fail a completed HTTP change.
       }
       // Invariant: The signing key just rotated: re-issue the caller's cookie.
-      const response = jsonResponse({ ok: true });
+      const response = sendReply(ex, { ok: true }, jsonResponse);
       response.headers.append(
         "set-cookie",
         sessionCookieHeader(await operator.makeToken(), secureCookie(ex)),
       );
       return response;
     };
-    return deps.backendKeys
-      ? deps.backendKeys.withPasswordLock(change)
-      : change();
+    return operator.withPasswordLock(change);
   });
 }

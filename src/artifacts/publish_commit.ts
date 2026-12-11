@@ -5,7 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { ArtifactError, publish, type AppPage } from "../artifacts";
 import { checkPage } from "./check";
-import { artifactWorkingPath } from "./working_path";
+import { artifactWorkingPath } from "../shared/artifacts";
 
 function errorPayload(error: ArtifactError) {
   return {
@@ -17,7 +17,7 @@ function emit(value: unknown): void {
   process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
 }
 
-export async function publishCommit(path: string): Promise<void> {
+async function publishCommit(path: string): Promise<void> {
   const repo = resolve(path);
   const owner = basename(dirname(repo));
   const id = basename(repo);

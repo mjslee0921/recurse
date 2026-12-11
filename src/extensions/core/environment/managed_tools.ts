@@ -105,12 +105,13 @@ export function managedTools(
   changeEnvironment?: (
     change: EnvironmentChange,
   ) => Promise<{ names: string[]; absent: string[] } | { refused: string }>,
+  cwdChanged?: (cwd: string) => Promise<void>,
 ) {
   return defineExtension({
     name: "recurse-managed-tools",
     tools: [
       defineTool({
-        name: "env",
+        name: "env_vars",
         description:
           "Environment overrides affect later tools and persist across turns/restarts. Results hide values. Unset removes overrides, not ambient defaults. Protected: RECURSE_*, PI_*, CHAT_DATA_DIR. Limits: 16,384 chars/value, 64 KiB total; multiline allowed.",
         parameters: Type.Object({
@@ -197,6 +198,7 @@ export function managedTools(
             (tx) => configure(tx, api.conversationId, { cwd }),
             context,
           );
+          await cwdChanged?.(cwd);
           return textResult(`Working directory is now ${cwd}.`, { cwd });
         },
       }),

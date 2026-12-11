@@ -1,6 +1,8 @@
 // Core CLI help and external Pi skills for every agent.
 import { join } from "node:path";
-import { type Config, EFFORT_MAX_LEVEL, EFFORT_MIN_LEVEL } from "../config";
+import type { Config } from "../config";
+import { EFFORT_LEVELS, isEffortLevel } from "../shared/effort_levels";
+import { findGit, gitMissing } from "../git_available";
 import { skillHelp, type SkillContext } from "../skill_context";
 const CORE_TOOLS = ["subagent", "worktree"] as const;
 
@@ -74,7 +76,7 @@ export class AgentTools {
     }
     let options: unknown[];
     try {
-      options = this.config.chatModels();
+      options = this.config.models.chatModels();
     } catch {
       return modelId;
     }
@@ -94,8 +96,8 @@ export class AgentTools {
     let ladder: Record<number, Record<string, unknown>>;
     let defaultLevel: number;
     try {
-      ladder = this.config.effortLevels();
-      defaultLevel = this.config.defaultEffortLevel();
+      ladder = this.config.levels.effortLevels();
+      defaultLevel = this.config.levels.defaultEffortLevel();
     } catch {
       ladder = {};
       defaultLevel = 0;
@@ -103,7 +105,7 @@ export class AgentTools {
     let labels: Record<string, unknown>;
     try {
       labels = {};
-      for (const option of this.config.chatModels())
+      for (const option of this.config.models.chatModels())
         if (typeof option.id === "string") labels[option.id] = option.label;
     } catch {
       labels = {};
@@ -117,7 +119,7 @@ export class AgentTools {
         "  (no levels available — configure them in Settings to enable subagents)",
       );
     } else {
-      for (let level = EFFORT_MIN_LEVEL; level <= EFFORT_MAX_LEVEL; level++) {
+      for (const level of EFFORT_LEVELS) {
         const entry = ladder[level];
         if (typeof entry !== "object" || entry === null) continue;
         const { model, reasoning } = entry;
@@ -134,12 +136,7 @@ export class AgentTools {
   /** The per-turn effort line for this conversation, or null. */
   conversationEffortLine(conv: Conv): string | null {
     const level = conv.level;
-    if (
-      typeof level !== "number" ||
-      !Number.isInteger(level) ||
-      level < EFFORT_MIN_LEVEL ||
-      level > EFFORT_MAX_LEVEL
-    ) {
+    if (!isEffortLevel(level)) {
       const model = conv.model;
       if (typeof model !== "string" || !model) return null;
       const thinking = conv.effort;
@@ -149,13 +146,9 @@ export class AgentTools {
           : "";
       return `Fixed model: ${this.modelLabel(model)}${reasoning} (no effort level).`;
     }
-    let model: string;
-    let reasoning: string;
-    try {
-      [model, reasoning] = this.config.resolveEffortLevel(level);
-    } catch {
-      return null;
-    }
+    const model = conv.model;
+    const reasoning = conv.effort;
+    if (typeof model !== "string" || typeof reasoning !== "string") return null;
     return (
       `This conversation runs at effort level ${level} ` +
       `(${this.modelLabel(model)}, reasoning ${reasoning}).`
@@ -166,13 +159,19 @@ export class AgentTools {
   async toolsSection(): Promise<string> {
     const toolsDir = this.config.paths.TOOLS_DIR;
     if (toolsDir === null) return "";
-    const out = ["Run Recurse tools from `$RECURSE_SRC`, not your cwd.", ""];
+    const out = ["Run Recurse tools via their `$RECURSE_SRC` paths.", ""];
     const item = (cmd: string, desc: string): void => {
       out.push(`bun ${cmd}`);
       for (const line of desc.split("\n")) out.push(line ? `  ${line}` : "");
       out.push("");
     };
-    item("$RECURSE_SRC/tools/subagent.ts …", this.help.get("subagent")!);
+    item(
+      "$RECURSE_SRC/tools/subagent.ts …",
+      withPermissionsLine(
+        this.help.get("subagent")!,
+        this.config.permissions.promptNames(),
+      ),
+    );
     out.push(
       "Name agents in short kebab-case; put task details in the prompt.",
     );
@@ -183,14 +182,42 @@ export class AgentTools {
       ...this.effortBlockLines(),
     );
     out.push("");
-    if ((await this.deps.gitReady()) && (await this.deps.targetIsGitRepo()))
+    const git = (await findGit()) !== null;
+    if (
+      git &&
+      (await this.deps.gitReady()) &&
+      (await this.deps.targetIsGitRepo())
+    )
       item("$RECURSE_SRC/tools/worktree.ts", this.help.get("worktree")!);
     out.push("");
     out.push(
-      "If Git reports no author identity, ask the operator; never make one up.",
+      "bun $RECURSE_SRC/tools/hooks.ts list|run — agent TypeScript hooks: $CHAT_DATA_DIR/hooks/agents/<id>/*.ts.",
+      "  Hooks run on events like tool calls (which they can block or change), model requests and run ends; see --help.",
+      "",
+    );
+    out.push(
+      git
+        ? "If Git reports no author identity, ask the operator; never make one up."
+        : `Git is not installed here. If a task needs Git (commits, worktrees, Artifacts, Changes), tell the user: ${gitMissing("<feature>")}`,
     );
     out.push("");
     out.push("Read `$RECURSE_SRC/AGENTS.md` before working on Recurse itself.");
     return out.join("\n").replace(/\s+$/u, "");
   }
+}
+
+/**
+ * Add the one --permissions line to the create entry, only when the instance
+ * defines sets of its own; otherwise the help is returned unchanged.
+ */
+function withPermissionsLine(help: string, names: readonly string[]): string {
+  if (!names.length) return help;
+  const lines = help.split("\n");
+  const next = lines.findIndex((line, index) => index > 0 && !/^\s/.test(line));
+  lines.splice(
+    next < 0 ? lines.length : next,
+    0,
+    `    --permissions <name>: pick a permission set (${names.join(", ")}); prefer these to writing your own with --permissions-json.`,
+  );
+  return lines.join("\n");
 }

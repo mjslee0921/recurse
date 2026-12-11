@@ -197,6 +197,7 @@ class Harness {
       }) as any,
     };
     return {
+      tokenUsage: () => null,
       claims: {
         metadataSnapshot: (cid) => {
           const conv = this.convs.get(cid);
@@ -211,9 +212,9 @@ class Harness {
           cwd,
         }),
       },
-      config: {
-        paths: { AGENT_FILES_DIR: "/data/tmp" },
-        agentTempLeaf: (key: string) => key,
+      paths: {
+        AGENT_FILES_DIR: "/data/tmp",
+        AGENT_TEMP_USES_SHORT_DEFAULT: false,
       } as any,
       sessionFiles: {} as any,
       boundSessionFile: async (_sid, file) => {
@@ -327,7 +328,7 @@ async function replay(row: Case): Promise<void> {
           since: (op.since as number | undefined) ?? null,
           instance,
         });
-        if (page.status === "ready") lastPage = page;
+        if (page.status === "ready") lastPage = { ...page };
         out = op.summary
           ? { status: page.status, blocks: (page.blocks as unknown[]).length }
           : {

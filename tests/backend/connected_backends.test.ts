@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { ensureAgentToken, verifyAgentToken } from "../../src/auth/agent_token";
 import {
   mkdtemp,
   mkdir,
@@ -27,7 +28,7 @@ import { registerBackendRoutes } from "../../src/web/backends";
 import { registerBackendProxy } from "../../src/web/backend_proxy";
 import { jsonResponse } from "../../src/web/router";
 import { conditionalJson } from "../../src/web/caching";
-import { API_MAJOR, API_REVISION } from "../../src/web/api_v1/schema";
+import { API_MAJOR, API_REVISION } from "../../src/shared/api_v1_schema";
 import { buildAuthApp, PASSWORD } from "./http_auth_app";
 import { until } from "./fixtures/durable_host/host";
 
@@ -178,18 +179,17 @@ test("home connects to password and open backends without exposing credentials",
   );
   const home = await buildAuthApp(join(directory, "home"), {
     backendKeys: true,
+    agentToken: (token) =>
+      verifyAgentToken(join(directory, "agents"), token, (id) =>
+        instance.conversations.convRowExists(id),
+      ),
     extraRoutes: (router) => {
       registerBackendRoutes(router, store, {
         title: (id) =>
           instance.conversations.metadataSnapshot(id)
             ? "Backend requester"
             : undefined,
-        deliverPlatformNote: (id, text) =>
-          instance.delivery.deliver(id, text, {
-            start: false,
-            source: "platform",
-            origin: "platform",
-          }),
+        deliverPlatformNote: instance.deliverPlatformNote,
       });
       status(router);
       registerBackendProxy(router, store);
@@ -253,15 +253,20 @@ test("home connects to password and open backends without exposing credentials",
     const opened = await instance.durable.open(cid);
     await setSafetyReviewOff(opened.conversation, true, BACKGROUND_CONTEXT);
     let turn = 0;
+    let firstRequest = "";
     const settings = async (args: Record<string, string>) => {
       let out = "";
+      await opened.conversation.waitForIdle(BACKGROUND_CONTEXT);
       faux.setResponses([
-        fauxAssistantMessage(
-          fauxToolCall("codemode", {
-            code: `text(await tools.recurse_settings(${JSON.stringify(args)}));`,
-          }),
-          { stopReason: "toolUse" },
-        ),
+        (request) => {
+          firstRequest = JSON.stringify(request.messages);
+          return fauxAssistantMessage(
+            fauxToolCall("codemode", {
+              code: `text(await tools.recurse_settings(${JSON.stringify(args)}));`,
+            }),
+            { stopReason: "toolUse" },
+          );
+        },
         (request) => {
           out = JSON.stringify(
             request.messages.findLast(
@@ -289,8 +294,18 @@ test("home connects to password and open backends without exposing credentials",
         return new Response("not a backend");
       },
     });
+    let elsewhereHits = 0;
+    const elsewhere = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch() {
+        elsewhereHits++;
+        return new Response("not a backend");
+      },
+    });
+    const cidToken = await ensureAgentToken(join(directory, "agents"), cid);
     const agentHeaders = {
-      "x-loopback-token": token,
+      "x-loopback-token": cidToken,
       "x-recurse-agent": cid,
       "x-recurse-bundled-tool": "subagent",
     };
@@ -318,6 +333,36 @@ test("home connects to password and open backends without exposing credentials",
       const loaded = await ConnectedBackends.load(piDir, "home", warn);
       await loaded.refreshStale();
       expect(hits).toBe(0);
+      const elsewhereUrl = `http://127.0.0.1:${elsewhere.port}`;
+      for (const [sent, status, detail] of [
+        [
+          elsewhereUrl,
+          409,
+          `dismiss is now at ${url}, not ${elsewhereUrl}; check the address and sign in again`,
+        ],
+        [
+          undefined,
+          422,
+          "The sign-in did not say which address it was for; reload the page and sign in again",
+        ],
+        [
+          `ftp://127.0.0.1:${elsewhere.port}`,
+          422,
+          "URL must use HTTPS (or HTTP on loopback), without credentials, query or fragment",
+        ],
+      ] as const) {
+        const refused = await call("/api/backends/dismiss/sign-in", "POST", {
+          url: sent,
+          password: PASSWORD,
+        });
+        expect(refused.status).toBe(status);
+        expect(await refused.json()).toEqual({ detail });
+        expect(
+          store.list().find((row) => row.label === "dismiss"),
+        ).toMatchObject({ url, state: "pending" });
+        expect(hits).toBe(0);
+        expect(elsewhereHits).toBe(0);
+      }
       for (const [path, method, body] of [
         ["/api/backends/dismiss/sign-in", "POST", { password: PASSWORD }],
         ["/api/backend-keys", "GET", undefined],
@@ -337,28 +382,40 @@ test("home connects to password and open backends without exposing credentials",
         label: "requested",
         url: remoteUrl,
       });
+      const before = faux.state.callCount;
       expect(
         (
           await call("/api/backends/requested/sign-in", "POST", {
+            url: remoteUrl,
             password: "wrong",
           })
         ).status,
       ).toBe(422);
+      await opened.conversation.waitForIdle(BACKGROUND_CONTEXT);
+      expect(faux.state.callCount).toBe(before);
       expect(await settings({ action: "list_remotes" })).toContain(
         "wrong password",
       );
+      expect(firstRequest).toContain(
+        "Signing in to backend requested failed: wrong password",
+      );
+      let woken = "";
+      faux.setResponses([
+        (request) => {
+          woken = JSON.stringify(request.messages.at(-1));
+          return fauxAssistantMessage("Noted.");
+        },
+      ]);
       expect(
         (
           await call("/api/backends/requested/sign-in", "POST", {
+            url: remoteUrl,
             password: PASSWORD,
           })
         ).status,
       ).toBe(200);
-      await until(async () =>
-        JSON.stringify(
-          await instance.durable.transcript(cid, { limit: 50 }),
-        ).includes("Backend requested is now connected"),
-      );
+      await opened.conversation.waitForIdle(BACKGROUND_CONTEXT);
+      expect(woken).toContain("Backend requested is now connected");
       const transcript = JSON.stringify(
         await instance.durable.transcript(cid, { limit: 50 }),
       );
@@ -405,6 +462,7 @@ test("home connects to password and open backends without exposing credentials",
       expect(hits).toBe(0);
     } finally {
       listener.stop(true);
+      elsewhere.stop(true);
     }
     expect((await connect("invalid label", remoteUrl)).status).toBe(422);
     for (const label of [".", "..", "...", "........"]) {
@@ -412,6 +470,7 @@ test("home connects to password and open backends without exposing credentials",
       expect(
         (
           await call(`/api/backends/${label}/sign-in`, "POST", {
+            url: remoteUrl,
             password: PASSWORD,
           })
         ).status,
@@ -420,7 +479,7 @@ test("home connects to password and open backends without exposing credentials",
         expect([403, 404]).toContain(
           (await call(`/api/backends/${label}/tree`)).status,
         );
-      expect(() => store.signIn(label, PASSWORD)).toThrow(
+      expect(() => store.signIn(label, remoteUrl, PASSWORD)).toThrow(
         "invalid backend label",
       );
       expect(
@@ -428,7 +487,7 @@ test("home connects to password and open backends without exposing credentials",
           await fetch(homeUrl + "/api/backends", {
             method: "POST",
             headers: {
-              "x-loopback-token": token,
+              "x-loopback-token": cidToken,
               "x-recurse-agent": cid,
               "x-recurse-bundled-tool": "subagent",
               "content-type": "application/json",
@@ -681,6 +740,7 @@ test("home connects to password and open backends without exposing credentials",
     try {
       await store.request("stalled", `http://127.0.0.1:${stalled.port}`, cid);
       const timedOut = await call("/api/backends/stalled/sign-in", "POST", {
+        url: `http://127.0.0.1:${stalled.port}`,
         password: PASSWORD,
       });
       expect(timedOut.status).toBe(504);

@@ -2,8 +2,9 @@
 
 Run `./recurse` with no target in a Recurse checkout (or `recurse` after
 installing) to develop Recurse itself. The launcher watches the checkout's Git
-HEAD: a new commit rebuilds and restarts the server once no turn is running.
-Uncommitted edits are not watched; restart to try them.
+HEAD: a new commit rebuilds and restarts the server without waiting for turns
+to finish. Unfinished turns resume on startup. Uncommitted edits are not watched;
+restart to try them.
 
 For the agent workflow, evidence tiers, review and test-writing rules, see
 [Develop Recurse for agents](agents/develop.md).
@@ -21,16 +22,9 @@ For the agent workflow, evidence tiers, review and test-writing rules, see
 ## Validation
 
 `tests/check.sh` defines the CI-equivalent suite. Never run stages concurrently.
-Read tests/check.sh and test headers for environment quirks. tests/check.sh unsets
-CHAT_REPO_URL and RECURSE_SELF_DEPLOY; unset them when running individual tests too.
-
-```bash
-tests/check.sh web       # Prettier, design checks, Oxlint, frontend tests/types/build
-tests/check.sh ts        # size limits, comment/test policy, backend Prettier/types/tests
-tests/check.sh browser   # rebuild web/dist, Playwright tests
-tests/check.sh provider  # reply-path tests against recorded providers
-tests/check.sh           # web, ts and browser in order
-```
+See the [test runner guide](../tests/README.md) for the stage list and linked
+suite notes. `tests/check.sh` unsets `CHAT_REPO_URL` and `RECURSE_SELF_DEPLOY`;
+unset them when running individual tests too.
 
 The Artifact browser group exercises commit hooks through real RTK as well as
 bash/codemode. It requires RTK 0.43.0 or newer on PATH; CI installs the pinned,
@@ -59,6 +53,12 @@ A release is a version in `package.json`, a `vX.Y.Z` tag in both repositories,
 and notes in the public repository's GitHub Release. `recurse --version` and
 the Settings header show the version and, in a Git checkout, the commit
 ([src/release.ts](../src/release.ts)).
+
+Before building a release, review [the tips list](../web/tips/list.ts) against
+all changes merged since the last version tag. Update tips for changed
+features, remove tips for removed features, and add tips for new user-facing
+features. Keep the list in display order (see the [Tips README](../web/tips/README.md)).
+Merge the tip updates in a separate PR before running `release.ts`.
 
 Run `bun /path/to/scripts/release.ts X.Y.Z` from anywhere. It makes a fresh
 temporary clone of recurse-dev main, bumps the version only when needed, and
@@ -91,8 +91,9 @@ command reference. The retained temporary directory can be deleted after use.
 existing install the same way. The checkout records its channel, and
 `recurse update` (`install.sh --update`) updates it in place along that
 channel; `recurse update --check` only reports. A running Recurse checks its
-channel at most once a day and offers "Update now" in Settings, which updates,
-rebuilds and restarts it once no turn is running
-([src/recurse_update.ts](../src/recurse_update.ts)). A checkout made from the development history
+channel automatically at most once a day. In Settings, "Check for updates"
+checks immediately, and "Update now" updates, rebuilds and restarts Recurse
+([src/recurse_update.ts](../src/recurse_update.ts)). Unfinished turns resume after
+restart. A checkout made from the development history
 moves to a release tag, but cannot fast-forward to the public `main`; reinstall
 it into a new `RECURSE_INSTALL_DIR` to track that branch.

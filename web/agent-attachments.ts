@@ -3,6 +3,8 @@
 // and Markdown never enter this boundary.
 
 import { backendFor } from "./backends/backend.js";
+import { apiPath } from "../src/shared/api/index.js";
+import { endpoint } from "./working-folder-url.js";
 
 export function attachmentSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "";
@@ -17,7 +19,9 @@ export function agentAttachmentHref(
   attachmentId: string,
 ): string {
   return backendFor(conversationId).url(
-    `/api/conversations/${encodeURIComponent(conversationId)}/attachments/${encodeURIComponent(attachmentId)}`,
+    apiPath("GET /api/conversations/{cid}/attachments/{attachment_id}", {
+      params: { cid: conversationId, attachment_id: attachmentId },
+    }),
   );
 }
 
@@ -35,9 +39,11 @@ type AttachmentSummary = {
   size?: number;
   inline_media_type?: string | null;
   unavailable?: "copied" | "missing";
+  path?: string;
+  machine?: string;
 };
 
-export type AgentAttachmentView =
+type AgentAttachmentView =
   | {
       kind: "image";
       id: string;
@@ -58,6 +64,14 @@ export type AgentAttachmentView =
       downloadLabel: string;
     }
   | {
+      kind: "path";
+      name: string;
+      path: string;
+      machine: string;
+      href: string;
+      previewHref: string | null;
+    }
+  | {
       kind: "unavailable";
       name: string;
       size: string;
@@ -75,6 +89,30 @@ export function agentAttachmentView(
 ): AgentAttachmentView {
   const name = item.name || "File";
   const size = item.size && item.size > 0 ? attachmentSize(item.size) : "";
+  if (item.path)
+    return {
+      kind: "path",
+      name,
+      path: item.path,
+      machine: item.machine ?? "",
+      href: endpoint(
+        conversationId,
+        "GET /api/conversations/{cid}/tree/raw",
+        item.machine
+          ? { path: item.path, machine: item.machine }
+          : { path: item.path },
+      ),
+      // Thumbnails read this server's disk, so another environment's file has none.
+      previewHref:
+        item.inline_media_type && !item.machine
+          ? backendFor(conversationId).url(
+              apiPath("GET /api/conversations/{cid}/path-image", {
+                params: { cid: conversationId },
+                query: { path: item.path, thumbnail: "1" },
+              }),
+            )
+          : null,
+    };
   if (!item.id || item.unavailable) {
     return {
       kind: "unavailable",
@@ -110,7 +148,10 @@ export function agentAttachmentView(
 
 export function agentAttachmentLayout(items: AttachmentSummary[]): string {
   const images = items.filter(
-    (item) => !!item.id && !item.unavailable && !!item.inline_media_type,
+    (item) =>
+      (!!item.id || !!item.path) &&
+      !item.unavailable &&
+      !!item.inline_media_type,
   ).length;
   if (images === 1) return "images-one";
   if (images === 2) return "images-two";
@@ -118,21 +159,10 @@ export function agentAttachmentLayout(items: AttachmentSummary[]): string {
   return "images-none";
 }
 
-export function attachmentUnavailableLabel(
+function attachmentUnavailableLabel(
   reason: AttachmentSummary["unavailable"],
 ): string {
   return reason === "copied"
     ? "Unavailable in copied conversation"
     : "File unavailable";
-}
-
-export function attachmentPreview(
-  items: AttachmentSummary[] | undefined,
-): string {
-  if (!items?.length) return "";
-  const available = items.filter((item) => item.id && !item.unavailable);
-  if (available.length === 1)
-    return `Attached file: ${available[0].name || "File"}`;
-  if (available.length > 1) return `${available.length} attached files`;
-  return "Attached file unavailable";
 }

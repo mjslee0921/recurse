@@ -1,3 +1,4 @@
+import type { ViewPage, ViewRow } from "../../src/shared/conversation_view";
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import {
   existsSync,
@@ -22,15 +23,11 @@ import {
 } from "@earendil-works/pi-ai";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { InboxDoc, LiveDoc } from "@earendil-works/pi-durable";
-import { DurableHost } from "../../src/agents/durable/host.ts";
-import {
-  customProviderSync,
-  durableModels,
-} from "../../src/agents/durable/models.ts";
+import { DurableHost } from "../../src/agents/durable/host";
 import { DurableViews } from "../../src/agents/durable/durable_rows.ts";
 import { ReportDoc } from "../../src/agents/durable/report.ts";
 import { deliverStop, withDurableStop } from "../../src/web/tree.ts";
-import { HttpError } from "../../src/web/router.ts";
+import { HttpError } from "../../src/web/router/index.ts";
 import {
   INFO,
   RuntimeLogger,
@@ -40,126 +37,12 @@ import {
   fauxHost,
   held,
   idle,
-  lifecycle,
   testDeps,
   until,
 } from "./fixtures/durable_host/host.ts";
 
 const root = mkdtempSync(join(tmpdir(), "durable-host-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
-
-const FAR = Date.now() + 365 * 24 * 3600 * 1000;
-
-describe("durableModels", () => {
-  const saved = { ...process.env };
-  afterEach(() => {
-    for (const key of ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"])
-      if (saved[key] === undefined) delete process.env[key];
-      else process.env[key] = saved[key];
-  });
-
-  test("ignores stray provider keys in the server environment", async () => {
-    const dir = mkdtempSync(join(root, "agent-"));
-    writeFileSync(join(dir, "auth.json"), "{}");
-    process.env.ANTHROPIC_API_KEY = "sk-ant-stray";
-    process.env.OPENAI_API_KEY = "sk-stray";
-    const models = durableModels(dir);
-    expect(await models.getAuth("anthropic")).toBeUndefined();
-    expect(await models.getAuth("openai")).toBeUndefined();
-    expect(await models.getAuth("openai-codex")).toBeUndefined();
-  });
-
-  test("each provider resolves only its own stored credential", async () => {
-    const dir = mkdtempSync(join(root, "agent-"));
-    writeFileSync(
-      join(dir, "auth.json"),
-      JSON.stringify({
-        anthropic: { type: "api_key", key: "sk-ant-stored" },
-        openai: { type: "api_key", key: "sk-openai-stored" },
-        "openai-codex": {
-          type: "oauth",
-          access: "codex-access",
-          refresh: "codex-refresh",
-          expires: FAR,
-          accountId: "acct",
-        },
-      }),
-    );
-    process.env.ANTHROPIC_API_KEY = "sk-ant-stray";
-    process.env.OPENAI_API_KEY = "sk-stray";
-    const models = durableModels(dir);
-    expect((await models.getAuth("anthropic"))?.auth.apiKey).toBe(
-      "sk-ant-stored",
-    );
-    expect((await models.getAuth("openai"))?.auth.apiKey).toBe(
-      "sk-openai-stored",
-    );
-    expect((await models.getAuth("openai-codex"))?.auth.apiKey).toBe(
-      "codex-access",
-    );
-    const authPath = join(dir, "auth.json");
-    const stored = JSON.parse(await Bun.file(authPath).text());
-    stored.openai.key = "sk-openai-updated";
-    await Bun.write(authPath, JSON.stringify(stored));
-    expect((await models.getAuth("openai"))?.auth.apiKey).toBe(
-      "sk-openai-updated",
-    );
-    await Promise.all([models.logout("anthropic"), models.logout("openai")]);
-    expect(await models.getAuth("anthropic")).toBeUndefined();
-    expect(await models.getAuth("openai")).toBeUndefined();
-    expect(JSON.parse(await Bun.file(authPath).text())).toEqual({
-      "openai-codex": stored["openai-codex"],
-    });
-  });
-
-  test("an Anthropic subscription resolves as OAuth, not an env key", async () => {
-    const dir = mkdtempSync(join(root, "agent-"));
-    writeFileSync(
-      join(dir, "auth.json"),
-      JSON.stringify({
-        anthropic: {
-          type: "oauth",
-          access: "ant-access",
-          refresh: "ant-refresh",
-          expires: FAR,
-        },
-      }),
-    );
-    process.env.ANTHROPIC_API_KEY = "sk-ant-stray";
-    const auth = await durableModels(dir).getAuth("anthropic");
-    expect(auth?.source).toBe("OAuth");
-    expect(JSON.stringify(auth)).not.toContain("sk-ant-stray");
-  });
-
-  test("a custom provider uses its stored key, else its env_key; removing it restores a built-in it replaced", async () => {
-    const dir = mkdtempSync(join(root, "agent-"));
-    writeFileSync(
-      join(dir, "auth.json"),
-      JSON.stringify({ stored: { type: "api_key", key: "stored-key" } }),
-    );
-    process.env.OPENAI_API_KEY = "sk-stray";
-    const models = durableModels(dir);
-    const spec = (models: string[]) => ({
-      base_url: "http://127.0.0.1:9/v1",
-      env_key: "CUSTOM_KEY",
-      wire_api: "responses" as const,
-      models: models.map((id) => ({ id })),
-    });
-    const sync = customProviderSync(models, (provider) =>
-      provider === "stored" ? "env-stored" : `env-${provider}`,
-    );
-    sync({ stored: spec(["a"]), fromenv: spec(["b"]), openai: spec(["c"]) });
-    expect((await models.getAuth("stored"))?.auth.apiKey).toBe("stored-key");
-    expect((await models.getAuth("fromenv"))?.auth.apiKey).toBe("env-fromenv");
-    expect(models.getModel("fromenv", "b")?.api).toBe("openai-responses");
-    expect(models.getModel("openai", "gpt-5")).toBeUndefined();
-    sync({ stored: spec(["a"]) });
-    expect(models.getModel("fromenv", "b")).toBeUndefined();
-    expect(models.getModel("openai", "c")).toBeUndefined();
-    expect(models.getModel("openai", "gpt-5")).toBeDefined();
-    expect(await models.getAuth("openai")).toBeUndefined();
-  });
-});
 
 type Rec = Record<string, unknown>;
 
@@ -196,7 +79,7 @@ function fauxModels() {
 }
 
 const rows = async (host: DurableHost, cid: string) =>
-  ((await host.view(cid, { limit: 50 })).blocks as Rec[]).map((b) => [
+  (await host.view(cid, { limit: 50 })).blocks.map((b) => [
     b.role,
     b.kind === "tool_call" ? `${String(b.name)}:${String(b.result)}` : b.text,
   ]);
@@ -223,6 +106,34 @@ function stopDeps(host: DurableHost, records: Record<string, Rec>) {
       stopProcesses: (cid) => host.stopProcesses(cid),
     },
   );
+}
+
+function daemonsOf(parent: number): number[] {
+  const found: number[] = [];
+  for (const name of readdirSync("/proc")) {
+    if (!/^\d+$/.test(name)) continue;
+    let stat: string;
+    try {
+      stat = readFileSync(`/proc/${name}/stat`, "utf8");
+    } catch {
+      continue;
+    }
+    const comm = stat.slice(stat.indexOf("(") + 1, stat.lastIndexOf(")"));
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    if (comm === "pi-env" && fields[0] !== "Z" && Number(fields[1]) === parent)
+      found.push(Number(name));
+  }
+  return found;
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    return !readFileSync(`/proc/${pid}/stat`, "utf8")
+      .slice(-80)
+      .includes(") Z ");
+  } catch {
+    return false;
+  }
 }
 
 function groupAlive(pgid: number): boolean {
@@ -282,17 +193,17 @@ describe("DurableHost", () => {
         const page = await host.view("c0");
         return (
           page.turn_status === "idle" &&
-          (page.blocks as Rec[]).some(
+          page.blocks.some(
             (block) => block.role === "assistant" && block.text === "kept",
           )
         );
       });
       const first = await host.view("c0", { limit: 1 });
-      expect((first.blocks as Rec[]).length).toBe(1);
+      expect(first.blocks.length).toBe(1);
       expect((await host.view("c0", { limit: 1 })).instance_id).toBe(
         first.instance_id,
       );
-      let newest!: Rec;
+      let newest!: ViewPage;
       for (let i = 1; i <= maxViews; i++) {
         const cid = `c${i}`;
         records[cid] = record(cid, root);
@@ -303,7 +214,7 @@ describe("DurableHost", () => {
       );
       const revisited = await host.view("c0", { limit: 1 });
       expect(revisited.instance_id).not.toBe(first.instance_id);
-      expect(revisited.session).toBe(first.session);
+      expect(revisited.session).toBe(first.session!);
       expect(revisited.blocks).toEqual(first.blocks);
     } finally {
       await host.close();
@@ -325,18 +236,18 @@ describe("DurableHost", () => {
     const host = hostFor({ c1: record("c1", root) }, models);
     try {
       await host.send("c1", "Run the command", "r1");
-      let first: Rec = {};
-      let initial: Rec = {};
+      let first: Partial<ViewRow> = {};
+      let initial!: ViewPage;
       await until(async () => {
         initial = await host.view("c1");
-        first = (initial.blocks as Rec[]).find((block) => block.running) ?? {};
+        first = initial.blocks.find((block) => block.running) ?? {};
         return first.running === true && String(first.result).includes("ready");
       });
       const { harness, conversation } = await host.open("c1");
       const live = await harness.snapshot(LiveDoc, conversation.id, context);
       const slot = live!.tools!.find((slot) => slot.status === "running")!;
       const task = await harness.getTask(slot.taskId!, context);
-      expect(first.tool_started_at_ms).toBe(task!.startedAt);
+      expect(first.tool_started_at_ms).toBe(task!.startedAt!);
       expect(typeof first.tool_started_at_ms).toBe("number");
       expect(typeof first.tool_elapsed_ms).toBe("number");
       const report = await harness.snapshot(
@@ -347,22 +258,22 @@ describe("DurableHost", () => {
       expect(first.artifact_id).toBe(
         `d-${report!.generation}-${String(task!.id)}`,
       );
-      let later: Rec = {};
-      let page: Rec = {};
+      let later!: ViewRow;
+      let page!: ViewPage;
       await until(async () => {
         page = await host.view("c1");
-        later = (page.blocks as Rec[]).find((block) => block.id === first.id)!;
+        later = page.blocks.find((block) => block.id === first.id)!;
         return Number(later.tool_elapsed_ms) > Number(first.tool_elapsed_ms);
       });
       expect(page.revision).toBe(initial.revision);
-      expect(later.tool_started_at_ms).toBe(task!.startedAt);
-      expect(later.artifact_id).toBe(first.artifact_id);
+      expect(later.tool_started_at_ms).toBe(task!.startedAt!);
+      expect(later.artifact_id).toBe(first.artifact_id!);
       expect(
         Number(later.tool_started_at_ms) + Number(later.tool_elapsed_ms),
       ).toBeLessThanOrEqual(Date.now());
       await host.stop("c1");
       await until(async () => (await host.view("c1")).turn_status === "idle");
-      const settled = ((await host.view("c1")).blocks as Rec[]).find(
+      const settled = (await host.view("c1")).blocks.find(
         (block) => block.id === first.id,
       )!;
       expect(settled.tool_started_at_ms).toBeUndefined();
@@ -394,12 +305,12 @@ describe("DurableHost", () => {
             persisted = true;
       },
     });
-    let progress: Rec | undefined;
+    let progress: ViewPage | undefined;
     const unsubscribe = host.subscribeView("c1", () => {
       void host.view("c1").then((page) => {
         if (
           !persisted &&
-          (page.blocks as Rec[]).some(
+          page.blocks.some(
             (row) =>
               row.role === "assistant" && String(row.text).includes("streamed"),
           )
@@ -429,87 +340,10 @@ describe("DurableHost", () => {
     );
     try {
       await expect(host.send("c1", "hi", "r1")).rejects.toThrow(
-        "Model meta/muse-spark-1.3-contributor is unavailable. Pick another effort level in the model picker, or fix its model in Settings > Effort ladder.",
+        "Model meta/muse-spark-1.3-contributor is unavailable. Pick an effort level again in the model picker. If needed, update the ladder in Settings first.",
       );
     } finally {
       await host.close();
-    }
-  });
-
-  test("a Settings custom provider runs turns against its endpoint with its env_key; an edit applies to the next send", async () => {
-    const seen: { path: string; auth: string | null; model: unknown }[] = [];
-    const chunk = (delta: object, finish: string | null = null) =>
-      `data: ${JSON.stringify({ id: "s", object: "chat.completion.chunk", created: 0, model: "small", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
-    const server = Bun.serve({
-      port: 0,
-      hostname: "127.0.0.1",
-      async fetch(request) {
-        const body = (await request.json()) as { model?: unknown };
-        seen.push({
-          path: new URL(request.url).pathname,
-          auth: request.headers.get("authorization"),
-          model: body.model,
-        });
-        return new Response(
-          chunk({ role: "assistant", content: "custom reply" }) +
-            chunk({}, "stop") +
-            "data: [DONE]\n\n",
-          { headers: { "Content-Type": "text/event-stream" } },
-        );
-      },
-    });
-    const settings = (path: string) => ({
-      "local-llm": {
-        base_url: `http://127.0.0.1:${server.port}${path}`,
-        env_key: "LOCAL_LLM_KEY",
-        wire_api: "completions",
-        models: [{ id: "small", context_window: 100000 }],
-      },
-    });
-    let providers = settings("/v1");
-    const dataDir = mkdtempSync(join(root, "data-"));
-    const records = { c1: record("c1", root) };
-    const asked: string[] = [];
-    const host = new DurableHost({
-      ...testDeps(
-        dataDir,
-        (cid) => records[cid as "c1"] ?? null,
-        () => Object.keys(records),
-        "local-llm/small",
-      ),
-      customProviders: () => providers,
-      customProviderEnvValue: (provider) => {
-        asked.push(provider);
-        return provider === "local-llm" ? "env-key-1" : undefined;
-      },
-    });
-    try {
-      await host.send("c1", "hello", "r1");
-      await until(async () => (await rows(host, "c1")).length === 2);
-      expect(await rows(host, "c1")).toEqual([
-        ["user", "hello"],
-        ["assistant", "custom reply"],
-      ]);
-      providers = settings("/v2");
-      await until(idle(host));
-      await host.send("c1", "again", "r2");
-      await until(async () => (await rows(host, "c1")).length === 4);
-      expect(seen).toEqual([
-        {
-          path: "/v1/chat/completions",
-          auth: "Bearer env-key-1",
-          model: "small",
-        },
-        {
-          path: "/v2/chat/completions",
-          auth: "Bearer env-key-1",
-          model: "small",
-        },
-      ]);
-      expect(new Set(asked)).toEqual(new Set(["local-llm"]));
-    } finally {
-      await host.close();
-      server.stop(true);
     }
   });
 
@@ -724,9 +558,7 @@ describe("DurableHost", () => {
       await host.send("c1", "read note.txt", "r1");
       await until(async () => {
         const view = await host.view("c1", { limit: 50 });
-        return (
-          view.turn_status === "idle" && (view.blocks as Rec[]).length === 4
-        );
+        return view.turn_status === "idle" && view.blocks.length === 4;
       });
       const view = await rows(host, "c1");
       expect(view.slice(0, 2)).toEqual([
@@ -771,7 +603,7 @@ describe("DurableHost", () => {
         active_run: null,
         pending: [],
       });
-      const blocks = (await host.view("c1")).blocks as Rec[];
+      const blocks = (await host.view("c1")).blocks;
       const reply = blocks.find((b) => b.text === "first answer")!;
       expect(reply.thinking_title).toBe("Plan");
       expect(await host.thinking("c1", reply.offset as number)).toEqual({
@@ -783,7 +615,7 @@ describe("DurableHost", () => {
         await conversation.compact(undefined, context),
         context,
       );
-      const marker = ((await host.view("c1")).blocks as Rec[]).find(
+      const marker = (await host.view("c1")).blocks.find(
         (b) => b.role === "compaction",
       )!;
       expect(String(marker.text)).toContain("summary of the work");
@@ -927,11 +759,11 @@ describe("DurableHost", () => {
       let attempted!: () => void;
       const failure = new Promise<void>((resolve) => (attempted = resolve));
       failing.harness.close = async () => {
-        failing.harness.close = close;
         attempted();
         throw new Error("injected close failure");
       };
       await failure;
+      failing.harness.close = close;
       faux.setResponses([fauxAssistantMessage("retry reply")]);
       await host.send("c1", "retry after failed close", "retry-close");
       await failing.harness.closed;
@@ -991,7 +823,6 @@ describe("DurableHost", () => {
     const { faux, models } = fauxModels();
     faux.setResponses([startShell(), fauxAssistantMessage("started")]);
     const records: Record<string, Rec> = { c1: record("c1", root) };
-    let stops = true;
     const counts: [string | null, number][] = [];
     const host: DurableHost = new DurableHost({
       ...testDeps(
@@ -1000,7 +831,6 @@ describe("DurableHost", () => {
         () => Object.keys(records),
       ),
       models,
-      stopGroup: async (group) => stops && lifecycle.stopGroup(group),
       rowChanged: (cid) =>
         counts.push([host.liveStatus(cid)[0], host.shells(cid).active_count]),
     });
@@ -1013,12 +843,6 @@ describe("DurableHost", () => {
         counts.some(([run, live]) => run === null && live === 1),
       );
       records.c1!.reap_deferred = true;
-      stops = false;
-      expect(await host.retire("c1")).toBe(false);
-      expect(groupAlive(pgid)).toBe(true);
-      expect(existsSync(storage)).toBe(true);
-      expect(host.shells("c1").active_count).toBe(1);
-      stops = true;
       expect(await host.retire("c1")).toBe(true);
       expect(groupAlive(pgid)).toBe(false);
       expect(existsSync(storage)).toBe(false);
@@ -1031,8 +855,8 @@ describe("DurableHost", () => {
     }
   });
 
-  test("shutdown proves each shell group gone and reports one it cannot", async () => {
-    const shutdown = async (stops: boolean) => {
+  test("shutdown stops each shell group", async () => {
+    const shutdown = async () => {
       const { faux, models } = fauxModels();
       faux.setResponses([startShell(), fauxAssistantMessage("started")]);
       const records: Record<string, Rec> = { c1: record("c1", root) };
@@ -1043,7 +867,6 @@ describe("DurableHost", () => {
           () => Object.keys(records),
         ),
         models,
-        stopGroup: async (group) => stops && lifecycle.stopGroup(group),
       });
       await host.send("c1", "start a shell", "r1");
       const pgid = await shellGroup(host, "c1");
@@ -1054,12 +877,9 @@ describe("DurableHost", () => {
       );
       return { failed, pgid };
     };
-    const proven = await shutdown(true);
-    expect(proven.failed).toBeNull();
-    expect(groupAlive(proven.pgid)).toBe(false);
-    const unproven = await shutdown(false);
-    expect(unproven.failed).toContain("survived shutdown");
-    expect(unproven.failed).toContain(`c1: ${unproven.pgid}`);
+    const stopped = await shutdown();
+    expect(stopped.failed).toBeNull();
+    expect(groupAlive(stopped.pgid)).toBe(false);
   }, 20_000);
 
   test("shells source the conversation's env file, not one the server process names", async () => {
@@ -1132,7 +952,7 @@ describe("DurableHost", () => {
           (await host.view("c1", { limit: 50 })).turn_status === "idle",
       );
       await until(async () =>
-        ((await host.view("c1", { limit: 50 })).blocks as Rec[]).some(
+        (await host.view("c1", { limit: 50 })).blocks.some(
           (block) => block.role === "shell-notice",
         ),
       );
@@ -1140,7 +960,7 @@ describe("DurableHost", () => {
       expect(view.filter(([role]) => role === "user")).toEqual([
         ["user", "run and wait"],
       ]);
-      const blocks = (await host.view("c1", { limit: 50 })).blocks as Rec[];
+      const blocks = (await host.view("c1", { limit: 50 })).blocks;
       const notices = blocks.filter((b) => b.role === "shell-notice");
       expect(notices.length).toBe(1);
       expect(String(notices[0]!.text)).toMatch(
@@ -1165,35 +985,55 @@ describe("DurableHost", () => {
     }
   });
 
-  test("the safety state is the recurse.safety document, not the record", async () => {
+  test("review is skipped only while the document and the record carry the same OFF revision", async () => {
     const { models } = fauxModels();
-    const records = { c1: { ...record("c1", root), safety_off: true } };
+    const records = {
+      c1: { ...record("c1", root), safety_off: true, safety_rev: 5 },
+    };
     const changed: string[] = [];
-    const host = hostFor(records, models, "faux/faux-1", (cid) =>
-      changed.push(cid),
-    );
+    let notify = () => {};
+    const host = hostFor(records, models, "faux/faux-1", (cid) => {
+      changed.push(cid);
+      notify();
+    });
+    const changes = async (done: () => boolean) => {
+      while (!done()) await new Promise<void>((resolve) => (notify = resolve));
+    };
     try {
-      const { conversation } = await host.open("c1");
-      expect(host.metadata("c1")).toMatchObject({
-        safety_off: false,
-        safety_off_active: false,
-      });
+      const { harness, conversation } = await host.open("c1");
+      expect(host.metadata("c1").safety_off_active).toBe(false);
       const safety = new URL(
         "../../src/extensions/core/safety/durable.ts",
         import.meta.url,
       ).href;
-      const { setSafetyReviewOff } = (await import(safety)) as {
+      const { setSafetyReviewOff, safetyReviewOff } = (await import(
+        safety
+      )) as {
+        safetyReviewOff: (
+          h: unknown,
+          c: unknown,
+          ctx: unknown,
+        ) => Promise<boolean>;
         setSafetyReviewOff: (
           c: unknown,
           off: boolean,
           ctx: unknown,
-        ) => Promise<void>;
+          rev?: number,
+        ) => Promise<boolean>;
       };
-      await setSafetyReviewOff(conversation, true, context);
-      await until(async () => host.metadata("c1").safety_off);
-      expect(host.metadata("c1").safety_off_active).toBe(true);
-      expect(host.safetyReviewOff("c1")).toBe(true);
-      expect(changed).toEqual(["c1", "c1"]);
+      const opened = changed.length;
+      await setSafetyReviewOff(conversation, true, context, 4);
+      await changes(() => changed.length > opened);
+      expect(await safetyReviewOff(harness, conversation, context)).toBe(true);
+      expect(host.metadata("c1").safety_off_active).toBe(false);
+      expect(host.safetyOffAllowed("c1", 4)).toBe(false);
+      const seen = changed.length;
+      await setSafetyReviewOff(conversation, true, context, 5);
+      await changes(() => host.metadata("c1").safety_off_active);
+      expect(host.safetyOffAllowed("c1", 5)).toBe(true);
+      records.c1.safety_rev = 6;
+      expect(host.metadata("c1").safety_off_active).toBe(false);
+      expect(changed.slice(seen)).toEqual(["c1"]);
     } finally {
       await host.close();
     }
@@ -1332,7 +1172,7 @@ describe("DurableHost", () => {
 const PIXEL_PNG =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
-test("a server killed mid-generation resumes and finishes the turn on restart", async () => {
+test("startup leaves idle sessions closed while a killed mid-generation turn resumes", async () => {
   const dataDir = mkdtempSync(join(root, "kill-"));
   const child = Bun.spawn(
     [
@@ -1355,19 +1195,47 @@ test("a server killed mid-generation resumes and finishes the turn on restart", 
   } finally {
     child.kill("SIGKILL");
   }
-  const { faux, host } = fauxHost(dataDir);
+  const { faux, host, records, work } = fauxHost(dataDir);
+  for (const cid of ["idle1", "idle2", "idle3", "unused"])
+    records[cid] = { id: cid, backend: "durable", workdir: work };
+  const opened: string[] = [];
+  host.deps.log = (event, fields) => {
+    if (event === "durable_open") opened.push(String(fields.cid));
+  };
   faux.setResponses([fauxAssistantMessage("resumed answer")]);
   try {
     await host.openLive();
+    console.log(
+      `startup recovery opened ${opened.length} sessions: ${opened.join(", ")}`,
+    );
+    expect(opened).toEqual(["c1"]);
+    expect([...host.opened.keys()]).toEqual(["c1"]);
     await until(async () => {
       const view = await host.view("c1", { limit: 50 });
-      return view.turn_status === "idle" && (view.blocks as Rec[]).length >= 2;
+      return view.turn_status === "idle" && view.blocks.length >= 2;
     });
     expect(await rows(host, "c1")).toEqual([
       ["user", "hello"],
       ["assistant", "resumed answer"],
     ]);
     expect(faux.state.callCount).toBe(1);
+    const activity = join(host.storagePath("c1"), "..", "activity");
+    await until(() => !existsSync(activity));
+    const next = held(fauxAssistantMessage("lazy answer"));
+    faux.setResponses([next.step]);
+    await host.send("idle1", "wake lazily", "op:operator::lazy");
+    await next.started;
+    const idleActivity = join(host.storagePath("idle1"), "..", "activity");
+    await until(() => existsSync(idleActivity));
+    next.release();
+    await until(() => host.runningCount() === 0 && !existsSync(idleActivity));
+    expect(await rows(host, "idle1")).toEqual([
+      ["user", "hello idle1"],
+      ["assistant", "settled idle1"],
+      ["user", "wake lazily"],
+      ["assistant", "lazy answer"],
+    ]);
+    expect(opened).toEqual(["c1", "idle1"]);
   } finally {
     await host.close();
   }
@@ -1387,6 +1255,7 @@ async function killedWithShell(
     { stdout: "pipe", stderr: "inherit" },
   );
   let pgid: number;
+  let daemons: number[] = [];
   try {
     phase("shell fixture stdout");
     const reader = child.stdout.getReader();
@@ -1396,21 +1265,31 @@ async function killedWithShell(
       if (done) throw new Error(`child exited: ${out}`);
       out += new TextDecoder().decode(value);
     }
-    pgid = (JSON.parse(out) as { pgid: number }).pgid;
+    const shown = JSON.parse(out) as {
+      pgid: number;
+      read: string;
+      notes: string;
+    };
+    pgid = shown.pgid;
+    expect(shown.read).toContain("alpha");
+    expect(shown.notes).toBe("beta\n");
+    daemons = daemonsOf(child.pid);
+    expect(daemons.length).toBeGreaterThan(0);
     phase("shell fixture exit");
     child.kill("SIGKILL");
     await child.exited;
   } finally {
     child.kill("SIGKILL");
   }
+  phase("daemon exit");
+  await until(() => !daemons.some(processAlive));
   phase("shell fixture group check");
-  expect(groupAlive(pgid)).toBe(true);
+  await until(() => !groupAlive(pgid));
   return pgid;
 }
 
 function restartedHost(
   dataDir: string,
-  stops: { value: boolean },
   log: (event: string) => void = () => undefined,
 ) {
   const { faux, models } = fauxModels();
@@ -1424,7 +1303,6 @@ function restartedHost(
       () => Object.keys(records),
     ),
     models,
-    stopGroup: async (group) => stops.value && lifecycle.stopGroup(group),
     log,
   });
   return { faux, host, records };
@@ -1449,7 +1327,7 @@ describe("failed-open recovery diagnostics", () => {
     const dataDir = mkdtempSync(join(root, "kill-open-failure-"));
     const pgid = await killedWithShell(dataDir, phase);
     let fail = true;
-    const { host, faux } = restartedHost(dataDir, { value: true }, (event) => {
+    const { host, faux } = restartedHost(dataDir, (event) => {
       if (event === "durable_open" && fail)
         throw new Error("open report failed");
     });
@@ -1476,18 +1354,13 @@ describe("failed-open recovery diagnostics", () => {
   }, 20_000);
 });
 
-test("a deletion after a restart stops the shell group of a conversation this process never opened", async () => {
+test("a deletion after a restart retires a conversation this process never opened, whose shell died with its daemon", async () => {
   const dataDir = mkdtempSync(join(root, "kill-reap-"));
   const pgid = await killedWithShell(dataDir);
-  const stops = { value: false };
-  const { host, records } = restartedHost(dataDir, stops);
+  const { host, records } = restartedHost(dataDir);
   const storage = join(host.storagePath("c1"), "..", "..");
   try {
     records.c1!.reap_deferred = true;
-    expect(await host.retire("c1")).toBe(false);
-    expect(groupAlive(pgid)).toBe(true);
-    expect(existsSync(storage)).toBe(true);
-    stops.value = true;
     expect(await host.retire("c1")).toBe(true);
     expect(groupAlive(pgid)).toBe(false);
     expect(existsSync(storage)).toBe(false);
@@ -1496,34 +1369,7 @@ test("a deletion after a restart stops the shell group of a conversation this pr
   }
 }, 20_000);
 
-test("a restart whose recovery cannot stop an old group resumes no work until it can", async () => {
-  const dataDir = mkdtempSync(join(root, "kill-fence-"));
-  const pgid = await killedWithShell(dataDir);
-  const stops = { value: false };
-  const { faux, host } = restartedHost(dataDir, stops);
-  faux.setResponses(
-    Array.from({ length: 4 }, () => fauxAssistantMessage("resumed answer")),
-  );
-  try {
-    await host.openLive();
-    const failed = await host.open("c1").catch((error: unknown) => error);
-    expect(String(failed)).toContain("survived");
-    expect(faux.state.callCount).toBe(0);
-    expect(groupAlive(pgid)).toBe(true);
-    stops.value = true;
-    await until(
-      async () =>
-        (await host.view("c1", { limit: 50 })).turn_status === "idle" &&
-        (await rows(host, "c1")).at(-1)?.[1] === "resumed answer",
-      10_000,
-    );
-    expect(groupAlive(pgid)).toBe(false);
-  } finally {
-    await host.close();
-  }
-}, 20_000);
-
-test("a server killed with a running background shell stops its group on restart, posts one lost notice, and finishes the run", async () => {
+test("a server killed with a running background shell loses its group with the daemon, posts one lost notice on restart, and finishes the run", async () => {
   const dataDir = mkdtempSync(join(root, "kill-shell-"));
   const pgid = await killedWithShell(dataDir);
   const { faux, host } = fauxHost(dataDir);

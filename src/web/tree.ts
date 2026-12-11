@@ -1,8 +1,11 @@
-// Thin authenticated tree/subagent/stop routes; fail closed before readiness.
-// Stop exact runs (unscoped: 422, stale: 409), never a replacement run.
-// Idle stop targets owned groups. Subagent-tool routes stay loopback-only,
-// except transcript reads also accept backend keys and operator sessions.
+// Authenticated tree/subagent routes; fail closed before readiness.
+// The CLI index projects stored records with live turn status and stays loopback-only.
+// Transcript reads also accept backend keys and operator sessions; narrowed callers see only their reach.
+// Stop exact runs or owned idle groups, never a replacement run.
 
+import type { ServedTreeRow } from "../shared/tree_protocol";
+import type { Reviver } from "../agents/supervisor/revive";
+import { callerPermissions, requireMessagesAll } from "./permission_checks";
 import { randomBytes } from "node:crypto";
 
 import {
@@ -12,17 +15,25 @@ import {
 } from "../observability/runtime_logging";
 import type { TranscriptQuery } from "../agents/durable/transcript";
 import { conditionalJson } from "./caching";
-import { jsonDictBody } from "./login";
+import { guestOf, jsonDictBody } from "./request";
+import { inScope } from "../auth";
 import { TEMP_ID_RE } from "./conversations";
 import { ReviveRefused } from "../agents/supervisor/revive";
-import { clientIp } from "./request_auth";
-import { HttpError, jsonResponse, type Exchange, type Router } from "./router";
+import { isOperator, throttleKey } from "./request_auth";
+import {
+  HttpError,
+  jsonResponse,
+  sendReply,
+  type Exchange,
+  type Router,
+} from "./router";
+import { TreeDeltaHistory } from "./tree_delta";
 
 type Rec = Record<string, unknown>;
 
 /** Client-supplied idempotency token for a deliver stop. */
-export const STOP_ID_RE = /^[A-Za-z0-9._-]{1,160}$/;
-export const STOP_DIAGNOSTIC_EVENTS: ReadonlySet<string> = new Set([
+const STOP_ID_RE = /^[A-Za-z0-9._-]{1,160}$/;
+const STOP_DIAGNOSTIC_EVENTS: ReadonlySet<string> = new Set([
   "capture_installed",
   "capture_seen",
   "dispatch_started",
@@ -31,31 +42,31 @@ export const STOP_DIAGNOSTIC_EVENTS: ReadonlySet<string> = new Set([
   "request_result",
   "request_failure",
 ]);
-export const STOP_DIAGNOSTIC_GENERATORS: ReadonlySet<string> = new Set([
+const STOP_DIAGNOSTIC_GENERATORS: ReadonlySet<string> = new Set([
   "random_uuid",
   "get_random_values",
   "fallback",
 ]);
-export const STOP_DIAGNOSTIC_INPUTS: ReadonlySet<string> = new Set([
+const STOP_DIAGNOSTIC_INPUTS: ReadonlySet<string> = new Set([
   "pointerdown",
   "touchstart",
   "click",
   "keyboard",
 ]);
-export const STOP_DIAGNOSTIC_POINTERS: ReadonlySet<string> = new Set([
+const STOP_DIAGNOSTIC_POINTERS: ReadonlySet<string> = new Set([
   "mouse",
   "touch",
   "pen",
   "unknown",
 ]);
-export const STOP_DIAGNOSTIC_RESULTS: ReadonlySet<string> = new Set([
+const STOP_DIAGNOSTIC_RESULTS: ReadonlySet<string> = new Set([
   "accepted",
   "rejected",
   "finished",
   "lookup_failed",
   "exception",
 ]);
-export const STOP_DIAGNOSTIC_WINDOW = 60.0;
+const STOP_DIAGNOSTIC_WINDOW = 60.0;
 export const STOP_DIAGNOSTIC_MAX = 32;
 const STOP_DIAGNOSTIC_IPS = 1024;
 const STOP_DIAGNOSTIC_FIELDS = new Set([
@@ -129,24 +140,67 @@ export interface TreeRoutesDeps extends DeliverStopDeps {
   /** 503 `service_storage_unavailable` + Retry-After until action-ready. */
   requireActionReady(): void;
   /** supervisor.tree. */
-  tree(): Promise<unknown>;
+  tree(): Promise<ServedTreeRow[]>;
   /** The loopback tool token on a loopback peer, for /api only. */
   loopbackAuthenticated(ex: Exchange): boolean;
   /** conversation_store.projection_ready. */
   projectionReady(): boolean;
+  /** False when the last startup or refresh scan skipped an agent database. */
+  scanComplete(): boolean;
   /** agent_nodes.node_cids. */
   nodeCids(): readonly string[];
-  /** conversation_store.cli_index. */
+  /** Conversation rows shaped for the CLI. */
   cliIndex(): Promise<Rec[]>;
   /** DurableHost.transcript; null for an unknown conversation. */
   transcript(cid: string, options: TranscriptQuery): Promise<Rec | null>;
+  /** The agents the caller may read; null reads every agent. */
+  readable(ex: Exchange): ((cid: string) => boolean) | null;
   readonly stopDiagnostics: StopDiagnosticBuckets;
   /** The agent archive (src/agents/supervisor/revive.ts). */
   readonly revive?: {
     search(query: string, offset: number, limit: number): Promise<unknown[]>;
-    revive(target: string, parent: string | null): Promise<unknown>;
-    reviveFrom(path: string, parent: string | null): Promise<unknown>;
+    revive(
+      target: string,
+      parent: string | null,
+      cap: Reviver | null,
+    ): Promise<unknown>;
+    reviveFrom(
+      path: string,
+      parent: string | null,
+      cap: Reviver | null,
+    ): Promise<unknown>;
   };
+}
+
+const CLI_INDEX_KEYS = new Set([
+  "id",
+  "parent",
+  "title",
+  "muted",
+  "taken_over",
+  "workdir",
+  "session_id",
+  "msg_count",
+  "status",
+  "active_turn",
+  "draft",
+  "backend",
+]);
+
+export function cliIndex(
+  rows: readonly Rec[],
+  liveStatus: (cid: string) => readonly [unknown, unknown],
+): Rec[] {
+  return rows.map((row) => {
+    const [status] = liveStatus(String(row.id));
+    const live =
+      status === "running" || status === "interrupting"
+        ? { ...row, status }
+        : row;
+    return Object.fromEntries(
+      Object.entries(live).filter(([key]) => CLI_INDEX_KEYS.has(key)),
+    );
+  });
 }
 
 export const defaultTokenHex = () => randomBytes(16).toString("hex");
@@ -194,7 +248,7 @@ async function acceptIdleProcessStop(
   return idle;
 }
 
-export interface DurableStop {
+interface DurableStop {
   owns(cid: string): boolean;
   stopStatus(cid: string): Promise<readonly [string | null, string | null]>;
   /** Abort exactly `expectedRun`; false when it is not the live run. */
@@ -343,12 +397,43 @@ export async function deliverStop(
   });
 }
 
+/** The rows under `scope`'s root, which is shown as a top-level agent. */
+function subtreeRows(
+  rows: ServedTreeRow[],
+  scope: { agents: string; root_created: number },
+): ServedTreeRow[] {
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const load = (id: string) =>
+    (byId.get(id) as unknown as Record<string, unknown>) ?? null;
+  return rows
+    .filter((row) => inScope(scope, row.id, load))
+    .map((row) =>
+      row.id === scope.agents
+        ? { ...row, parent: null, agent: { ...row.agent, parent: null } }
+        : row,
+    );
+}
+
 export function registerTreeRoutes(router: Router, deps: TreeRoutesDeps): void {
-  router.get("/api/tree", async (ex) => {
+  const history = new TreeDeltaHistory();
+  router.api("GET /api/tree", async (ex) => {
     // Invariant: Until the startup replay applies, an empty tree would read as
     // a fresh install: refuse with the loading signal instead.
     deps.requireActionReady();
-    return conditionalJson(ex.request, await deps.tree());
+    const rows = await deps.tree();
+    // Invariant: a guest gets its subtree's rows in full, never a delta:
+    // the delta history is shared, so its bases name other trees' agents.
+    const guest = guestOf(ex);
+    if (guest)
+      return sendReply(ex, subtreeRows(rows, guest.link.scope), (rows) =>
+        conditionalJson(ex.request, rows),
+      );
+    const base = ex.request.headers.get("x-recurse-tree-base");
+    return sendReply(ex, rows, (rows) =>
+      base !== null && Array.isArray(rows)
+        ? history.respond(ex.request, rows, base)
+        : conditionalJson(ex.request, rows),
+    );
   });
 
   router.get("/api/subagent-tool/conversations", async (ex) => {
@@ -361,7 +446,15 @@ export function registerTreeRoutes(router: Router, deps: TreeRoutesDeps): void {
     const rows = await deps.cliIndex();
     const known = new Set(rows.map((row) => row.id));
     for (const cid of nodeCids) if (!known.has(cid)) rows.push({ id: cid });
-    return jsonResponse({ conversations: rows, complete: true });
+    const readable = deps.readable(ex);
+    // Invariant: A scan that skipped an agent database, or a list cut to the
+    // caller's reach, may omit live rows, so sweepers must retire nothing.
+    return jsonResponse({
+      conversations: readable
+        ? rows.filter((row) => readable(String(row.id)))
+        : rows,
+      complete: readable === null && deps.scanComplete(),
+    });
   });
 
   router.get(
@@ -369,14 +462,16 @@ export function registerTreeRoutes(router: Router, deps: TreeRoutesDeps): void {
     async (ex) => {
       if (
         !deps.loopbackAuthenticated(ex) &&
-        !["backend-key", "cookie", "tailscale", "local"].includes(
-          String(ex.state.auth_method),
-        )
+        !isOperator(ex, { allowBackendKey: true })
       )
         throw new HttpError(403);
       const limit = Math.min(Math.max(Number(ex.query.limit), 1), 50);
       const query = { ...ex.query, limit } as TranscriptQuery;
-      const window = await deps.transcript(ex.params.cid!, query);
+      const readable = deps.readable(ex);
+      const window =
+        readable && !readable(ex.params.cid!)
+          ? null
+          : await deps.transcript(ex.params.cid!, query);
       if (window === null) throw new HttpError(404, "conversation not found");
       return jsonResponse(window);
     },
@@ -436,11 +531,14 @@ export function registerTreeRoutes(router: Router, deps: TreeRoutesDeps): void {
       (typeof parent !== "string" || !TEMP_ID_RE.test(parent))
     )
       throw new HttpError(422, "parent must be an agent id or null");
+    const load = (id: string) => deps.loadConversation(id);
+    requireMessagesAll(ex, load, "reviving agents");
+    const cap = callerPermissions(ex, load);
     try {
       return jsonResponse(
         from !== undefined
-          ? await revive.reviveFrom(from as string, parent)
-          : await revive.revive((target as string).trim(), parent),
+          ? await revive.reviveFrom(from as string, parent, cap)
+          : await revive.revive((target as string).trim(), parent, cap),
       );
     } catch (error) {
       if (error instanceof ReviveRefused)
@@ -515,8 +613,7 @@ export function registerTreeRoutes(router: Router, deps: TreeRoutesDeps): void {
     )
       throw new HttpError(422, "invalid Stop diagnostic status");
     const empty = () => new Response(null, { status: 204 });
-    if (!deps.stopDiagnostics.allowed(clientIp(ex.request.headers, ex.client)))
-      return empty();
+    if (!deps.stopDiagnostics.allowed(throttleKey(ex))) return empty();
     const fields: Rec = {
       stage: event,
       stop_id: stopId,

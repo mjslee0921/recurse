@@ -1,8 +1,10 @@
 // Browser connection-health wiring: one deduplicated /api/version probe serves
 // the generation watcher, Retry button, lifecycle wakeups, and outage recovery.
+// Generation checks wait for the tree and any open conversation, not a draft
+// or empty selection. Unsent work defers updates in Settings until cleared.
 import { homeBackend } from "./backends/backend.js";
 import { embeddedFrameHidden } from "./state.js";
-import { apiJson, connectionHealth } from "./api.js";
+import { call, connectionHealth } from "./api.js";
 import { refreshTheme } from "./settings/themes.js";
 import {
   HealthProbe,
@@ -17,7 +19,7 @@ import {
   matchingGenerationUrl,
 } from "./connection/generation-recovery.js";
 
-export const VERSION_PROBE_INTERVAL_MS = 5_000;
+const VERSION_PROBE_INTERVAL_MS = 5_000;
 
 function elapsedLabel(ms: number): string {
   const seconds = Math.max(0, Math.floor(ms / 1000));
@@ -45,15 +47,22 @@ export function startConnectionMonitoring(
   let previousPhase: ConnectionPhase | null = null;
   let indicatorWasVisible = false;
   const updateStatus = document.querySelector<HTMLElement>("#update-status");
+  const windowsError =
+    document.querySelector<HTMLElement>("#window-load-error");
+  const windowsStatus = windowsError?.querySelector('[role="status"]');
+  const reloadWindows = windowsError?.querySelector("button");
   let recoveryPending = false;
   let manualRetry = false;
   let updateTarget: string | null = null;
   let generationEnabled = false;
 
+  const settingsButton = document.querySelector<HTMLElement>("#settings-btn");
   const clearUpdateStatus = () => {
     if (!updateStatus) return;
     updateStatus.textContent = "";
     updateStatus.classList.remove("on");
+    settingsButton?.setAttribute("title", "Settings");
+    settingsButton?.setAttribute("aria-label", "Settings");
   };
 
   const showUpdateStatus = (message: string, target: string) => {
@@ -68,15 +77,21 @@ export function startConnectionMonitoring(
     button.addEventListener("click", () => attemptUpdate(target, false));
     updateStatus.append(text, button);
     updateStatus.classList.add("on");
+    settingsButton?.setAttribute("title", "Settings — page update ready");
+    settingsButton?.setAttribute("aria-label", "Settings — page update ready");
   };
 
   function attemptUpdate(target: string, automatic: boolean): void {
     const ready = new Event("recurse:update-ready", { cancelable: true });
     if (!window.dispatchEvent(ready)) {
-      showUpdateStatus(
-        "Update ready — send or clear unsent work first.",
-        target,
-      );
+      if (windowsStatus && !windowsError?.hidden)
+        windowsStatus.textContent =
+          "Windows could not load. Send or clear unsent work before reloading.";
+      if (target !== loadedVersion)
+        showUpdateStatus(
+          "Update ready — save, send or clear unsent work first.",
+          target,
+        );
       return;
     }
     if (
@@ -94,16 +109,13 @@ export function startConnectionMonitoring(
 
   const checkGeneration = async (signal: AbortSignal): Promise<boolean> => {
     try {
-      const { response, data } = await apiJson<{
-        version?: string;
-        api?: number;
-        theme?: string;
-      }>(
-        "/api/version",
-        { cache: "no-store", signal },
+      const response = await call(
+        "GET /api/version",
+        { init: { cache: "no-store", signal } },
         { availability: "core", timeoutMs: 8_000 },
       );
       if (!response.ok) return false;
+      const data = await response.json();
       homeBackend.apiVersion = data.api ?? null;
       void refreshTheme(data.theme, signal).catch(() => {});
       const current = data.version || "";
@@ -197,7 +209,13 @@ export function startConnectionMonitoring(
     embeddedFrameHidden() ? null : probe.request({ force, suppressStale });
   void generationReady.then(() => {
     generationEnabled = true;
+    if (reloadWindows) reloadWindows.disabled = false;
+    if (windowsStatus) windowsStatus.textContent = "Windows could not load.";
     requestProbe(true);
+  });
+  window.addEventListener("recurse:check-for-update", () => requestProbe(true));
+  reloadWindows?.addEventListener("click", () => {
+    attemptUpdate(updateTarget || loadedVersion, false);
   });
   retry.addEventListener("click", () => {
     if (connectionHealth.snapshot().phase === "auth-expired") {

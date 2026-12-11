@@ -3,23 +3,25 @@
 // paint. A failing script falls back to the built-in one under a banner; an
 // agent's change shows a notice until it is acted on.
 import { html, nothing, render } from "lit";
-import { apiJson, jpost } from "../api.js";
+import { can } from "../access.js";
+import { call } from "../api.js";
+import type { SidebarScriptState } from "../../src/shared/api/index.js";
 import { embedded, state as app } from "../state.js";
-import { SIDEBAR_CHANGE } from "./actions.js";
-import { checkSections, type ScriptSection } from "./arrangement.js";
-import type { SidebarRow } from "./rows.js";
-import type { ScriptResult } from "./sandbox.js";
+import { SIDEBAR_CHANGE } from "./events.js";
+import {
+  checkSections,
+  checkNewAgent,
+  LatestRun,
+  type SidebarRow,
+  type ScriptResult,
+  type NewAgent,
+  type Action,
+  type ScriptAction,
+  type ScriptSection,
+  type Section,
+} from "../../src/shared/sidebar_script/index.js";
 
-export interface ScriptVersion {
-  at: number;
-  by: string;
-  script: string | null;
-}
-export interface ScriptState {
-  script: string | null;
-  default: string;
-  history: ScriptVersion[];
-}
+export type ScriptState = SidebarScriptState;
 type Failure = { error: string; line: number | null };
 type Input = { script: string; rows: SidebarRow[]; now: number };
 
@@ -35,6 +37,27 @@ const REFRESH_MS = 3000;
 
 let current: ScriptState | null = null;
 let output: unknown = null;
+let checkedIds: Set<string> | null = null;
+let newAgent: NewAgent | undefined;
+let latestRows: SidebarRow[] = [];
+/** Read creation settings after the active script has been checked. */
+export async function newAgentSettings(): Promise<NewAgent | undefined> {
+  if (!current) {
+    const response = await call("GET /api/sidebar/script");
+    if (!response.ok)
+      throw new Error("Couldn't load New agent settings. Try again.");
+    setScriptState(await response.json());
+  }
+  if (current?.script) {
+    schedule({
+      script: current.script,
+      rows: latestRows,
+      now: Date.now() / 1000,
+    });
+    await runs.finished;
+  }
+  return current?.script && !failure ? newAgent : undefined;
+}
 let failure: Failure | null = null;
 let problem = "";
 try {
@@ -56,6 +79,7 @@ const store = (key: string, value: string | null) => {
  * script; a new run starts when the rows have changed.
  */
 export function scriptOutput(rows: SidebarRow[], now: number): unknown {
+  latestRows = rows;
   if (embedded) return null;
   refreshScript();
   if (current?.script) schedule({ script: current.script, rows, now });
@@ -65,10 +89,19 @@ export function scriptOutput(rows: SidebarRow[], now: number): unknown {
 /** The script state Settings shows, fetched again when it changes. */
 export const scriptState = (): ScriptState | null => current;
 
+/** New rows enter their checked section, never a temporary Unsorted section. */
+export function arrangedScriptRows(rows: SidebarRow[]): SidebarRow[] {
+  return current?.script && !failure && output && checkedIds
+    ? rows.filter((row) => checkedIds!.has(row.id))
+    : rows;
+}
+
 export function setScriptState(next: ScriptState): void {
   if (JSON.stringify(next) === JSON.stringify(current)) return;
   if (next.script !== current?.script) {
     [lastKey, failure, problem] = ["", null, ""];
+    newAgent = undefined;
+    checkedIds = null;
     if (!next.script) {
       output = null;
       store(LAYOUT_KEY, null);
@@ -80,15 +113,13 @@ export function setScriptState(next: ScriptState): void {
 
 let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 /** Fetch the script soon; at most one fetch per REFRESH_MS. */
-export function refreshScript(): void {
-  if (refreshTimer) return;
+function refreshScript(): void {
+  if (refreshTimer || !can("operate")) return;
   refreshTimer = setTimeout(
     async () => {
       try {
-        const { response, data } = await apiJson<ScriptState>(
-          "/api/sidebar/script",
-        );
-        if (response.ok) setScriptState(data);
+        const response = await call("GET /api/sidebar/script");
+        if (response.ok) setScriptState(await response.json());
       } catch {}
       refreshTimer = undefined;
     },
@@ -98,44 +129,44 @@ export function refreshScript(): void {
 
 /** Undo or reset the script; the answer is the new state or an error. */
 export async function changeScript(action: "undo" | "reset"): Promise<void> {
-  const response = await jpost("/api/sidebar/script", { action });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body.detail || "Couldn't change it");
-  setScriptState(body as ScriptState);
+  const response = await call("POST /api/sidebar/script", { body: { action } });
+  const body = await response.json().catch(() => null);
+  if (!response.ok || !body)
+    throw new Error(
+      (body as { detail?: string } | null)?.detail || "Couldn't change it",
+    );
+  setScriptState(body);
 }
 
 let lastKey = "";
-let next: Input | null = null;
-let running = false;
+const runs = new LatestRun<Input>(runInWorker, (input, result) => {
+  if (input.script !== current?.script) return;
+  // Invariant: a timeout depends on the device's load, not the input, so
+  // the next sidebar update runs the same input again.
+  if ("timeout" in result) lastKey = "";
+  const before = JSON.stringify([output, failure]);
+  let addedRows = false;
+  try {
+    if ("error" in result) throw result;
+    newAgent = checkNewAgent(result.newAgent);
+    [output, failure] = [compact(result.sections, input.rows), null];
+    addedRows = input.rows.some((row) => !checkedIds?.has(row.id));
+    checkedIds = new Set(input.rows.map((row) => row.id));
+    store(LAYOUT_KEY, JSON.stringify(output));
+  } catch (error) {
+    failure = (error as Failure).error
+      ? (error as Failure)
+      : { error: String((error as Error).message), line: null };
+  }
+  if (addedRows || JSON.stringify([output, failure]) !== before) changed();
+});
 /** Queue a run; idle_for alone changes it once a minute. */
 function schedule(input: Input): void {
   const rows = input.rows.map((row) => ({ ...row, idle_for: 0 }));
   const key = JSON.stringify([input.script, rows, Math.floor(input.now / 60)]);
   if (key === lastKey) return;
-  [lastKey, next] = [key, input];
-  if (!running) void drain();
-}
-
-async function drain(): Promise<void> {
-  running = true;
-  while (next) {
-    const input: Input = next;
-    next = null;
-    const result = await runInWorker(input);
-    if (next || input.script !== current?.script) continue;
-    const before = JSON.stringify([output, failure]);
-    try {
-      if ("error" in result) throw result;
-      [output, failure] = [compact(result.sections, input.rows), null];
-      store(LAYOUT_KEY, JSON.stringify(output));
-    } catch (error) {
-      failure = (error as Failure).error
-        ? (error as Failure)
-        : { error: String((error as Error).message), line: null };
-    }
-    if (JSON.stringify([output, failure]) !== before) changed();
-  }
-  running = false;
+  lastKey = key;
+  runs.push(input);
 }
 
 /** Checked output with row ids in place of rows, as the device keeps it. */
@@ -144,11 +175,32 @@ function compact(sections: unknown, rows: SidebarRow[]): ScriptSection[] {
     0,
     (sections as unknown[]).length,
   );
-  return named.map(({ ids, actions, ...section }) => ({
+  const scriptAction = ({
+    ids,
+    clearAsked,
+    ...action
+  }: Action): ScriptAction =>
+    action.start
+      ? { label: action.label, icon: action.icon, start: true, set: action.set }
+      : {
+          ...action,
+          ...(clearAsked ? { clear: "ask" } : {}),
+          rows: ids,
+        };
+  const compactSection = ({
+    ids,
+    actions,
+    rowActions,
+    sections,
+    path: _path,
+    ...section
+  }: Section): ScriptSection => ({
     ...section,
-    rows: ids,
-    actions: actions.map(({ ids, ...action }) => ({ ...action, rows: ids })),
-  }));
+    ...(sections ? { sections: sections.map(compactSection) } : { rows: ids }),
+    actions: actions.map(scriptAction),
+    rowActions: rowActions.map(scriptAction),
+  });
+  return named.map(compactSection);
 }
 
 let worker: Worker | null = null;
@@ -176,7 +228,11 @@ function runInWorker(input: Input): Promise<ScriptResult> {
         const timer = setTimeout(() => {
           if (worker === w) worker = null;
           w.terminate();
-          resolve({ error: `It ran longer than ${ANSWER_MS} ms`, line: null });
+          resolve({
+            error: `It ran longer than ${ANSWER_MS} ms`,
+            line: null,
+            timeout: true,
+          });
         }, ANSWER_MS);
         w.onmessage = ({ data }) => {
           clearTimeout(timer);
@@ -297,8 +353,10 @@ export function lineDiff(before: string, after: string): string[] {
   ];
   if (a.length * b.length > DIFF_CELLS)
     return around([...a.map((l) => `-${l}`), ...b.map((l) => `+${l}`)]);
-  const common = a.map(() => new Array<number>(b.length + 1).fill(0));
-  common.push(new Array<number>(b.length + 1).fill(0));
+  const common = Array.from(
+    { length: a.length + 1 },
+    () => new Uint32Array(b.length + 1),
+  );
   for (let i = a.length - 1; i >= 0; i--)
     for (let j = b.length - 1; j >= 0; j--)
       common[i]![j] =
@@ -308,9 +366,10 @@ export function lineDiff(before: string, after: string): string[] {
   const lines: string[] = [];
   let [i, j] = [0, 0];
   while (i < a.length || j < b.length) {
-    if (i < a.length && j < b.length && a[i] === b[j])
-      (lines.push(` ${a[i++]}`), j++);
-    else if (
+    if (i < a.length && j < b.length && a[i] === b[j]) {
+      lines.push(` ${a[i++]}`);
+      j++;
+    } else if (
       j < b.length &&
       (i >= a.length || common[i]![j + 1]! >= common[i + 1]![j]!)
     )

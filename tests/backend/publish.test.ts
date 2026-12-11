@@ -1,5 +1,12 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  rm,
+  truncate,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -7,10 +14,7 @@ import {
   registerFile,
   removeFile,
 } from "../../src/agents/runtime/attachments/publish";
-import {
-  MAX_FILE_BYTES,
-  MAX_UPLOAD_BYTES,
-} from "../../src/agents/runtime/attachments/base";
+import { MAX_FILE_BYTES } from "../../src/agents/runtime/attachments/base";
 import { publishedFiles } from "../../src/agents/runtime/attachments/published";
 
 async function withCollection(fn: (collection: string) => Promise<void>) {
@@ -40,13 +44,10 @@ test("a conversation can hold more than the former 100 MB cap", () =>
       return () => (++n).toString(16).padStart(32, "0");
     })();
     const items = [];
-    const payload = new Uint8Array(MAX_UPLOAD_BYTES);
+    const payload = new Uint8Array(25 * 1024 * 1024);
     for (let n = 0; n < 5; n++)
       items.push(
-        await addUpload(collection, "owner", payload, `f${n}.bin`, {
-          ids,
-          limits: { maxFileBytes: MAX_FILE_BYTES },
-        }),
+        await addUpload(collection, "owner", payload, `f${n}.bin`, { ids }),
       );
     expect(items).toHaveLength(5);
     expect(await publishedFiles(collection, "owner")).toHaveLength(5);
@@ -55,11 +56,12 @@ test("a conversation can hold more than the former 100 MB cap", () =>
     );
   }));
 
-test("an agent publishes up to 100 MB; uploads stay at 25 MB", () =>
+test("a publication records its path without copying", () =>
   withCollection(async (collection) => {
-    const source = join(collection, "..", "big.bin");
+    const folder = join(collection, "..");
+    const source = join(folder, "big.bin");
     await writeFile(source, "x");
-    await truncate(source, MAX_UPLOAD_BYTES + 1);
+    await truncate(source, MAX_FILE_BYTES + 1);
     const run = "a".repeat(32);
     const published = await registerFile(
       collection,
@@ -69,21 +71,23 @@ test("an agent publishes up to 100 MB; uploads stay at 25 MB", () =>
       source,
       "/",
     );
-    expect(published.size).toBe(MAX_UPLOAD_BYTES + 1);
-    const second = join(collection, "..", "second.txt");
+    expect(published).toMatchObject({ name: "big.bin", path: source });
+    expect(await readdir(collection)).toEqual([`${published.id}.json`]);
+    const second = join(folder, "second.txt");
     await writeFile(second, "second published file");
     const other = await registerFile(
       collection,
       "owner",
       run,
       "call-1",
-      second,
-      "/",
+      "second.txt",
+      folder,
       { manyPerCall: true },
     );
+    expect(other.path).toBe(second);
     for (const [path, id] of [
       [source, published.id],
-      [second, other.id],
+      ["second.txt", other.id],
     ]) {
       const replayed = await registerFile(
         collection,
@@ -91,32 +95,39 @@ test("an agent publishes up to 100 MB; uploads stay at 25 MB", () =>
         run,
         "call-1",
         String(path),
-        "/",
+        folder,
         { manyPerCall: true },
       );
       expect(replayed.id).toBe(id);
     }
-    expect(await publishedFiles(collection, "owner")).toHaveLength(2);
-    const version = await registerFile(
-      collection,
-      "owner",
-      run,
-      "new-call",
-      second,
-      "/",
-      { manyPerCall: true },
-    );
-    expect(version.id).not.toBe(other.id);
-    await expect(
-      addUpload(
-        collection,
-        "owner",
-        new Uint8Array(MAX_UPLOAD_BYTES + 1),
-        "big.bin",
-      ),
-    ).rejects.toThrow("file is too large (max 25 MB)");
-    await truncate(source, MAX_FILE_BYTES + 1);
+    await rm(source);
+    expect(
+      (await publishedFiles(collection, "owner")).map((file) => file.path),
+    ).toEqual(expect.arrayContaining([source, second]));
     await expect(
       registerFile(collection, "owner", run, "call-2", source, "/"),
-    ).rejects.toThrow("file is too large (max 100 MB)");
+    ).rejects.toThrow("No such file or directory");
+    await expect(
+      registerFile(collection, "owner", run, "call-3", folder, "/"),
+    ).rejects.toThrow("source must be a regular file");
+    expect(await removeFile(collection, "owner", String(other.id))).toBe(true);
+    expect(await publishedFiles(collection, "owner")).toHaveLength(1);
+  }));
+
+test("a streamed upload stops at its cap and leaves no staged bytes", () =>
+  withCollection(async (collection) => {
+    let pulled = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += 1;
+        controller.enqueue(new Uint8Array(4));
+      },
+    });
+    await expect(
+      addUpload(collection, "owner", body, "big.bin", {
+        limits: { maxFileBytes: 10 },
+      }),
+    ).rejects.toThrow("file is too large (max 0 MB)");
+    expect(pulled).toBeLessThan(10);
+    expect(await readdir(collection)).toEqual([]);
   }));

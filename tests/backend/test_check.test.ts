@@ -18,6 +18,32 @@ const fixture = (name: string) =>
     "utf8",
   );
 
+// Regression: #3885 a self-restoring commit wrapper was consumed by an unrelated earlier commit.
+test("a replaced method that restores itself on its first call is flagged", () => {
+  expect(
+    checkTests("tests/backend/example.test.ts", fixture("one-shot")).map(
+      (v) => `${v.line}:${v.rule}`,
+    ),
+  ).toEqual(["2:T6", "7:T6"]);
+});
+
+// Regression: #3968 the share-link test re-read a transient status it had just waited for.
+test("an assertion that re-reads the state a wait just proved is flagged", () => {
+  expect(
+    checkTests(
+      "tests/mobile_browser/example.ts",
+      fixture("reread-after-wait"),
+    ).map((v) => `${v.line}:${v.rule} ${v.reason}`),
+  ).toEqual([
+    "5:T6 positive visibility snapshot; wait with locator.waitFor() or browserExpect(locator).toBeVisible()",
+    "5:T6 re-reads a state it just waited for",
+    "7:T6 re-reads a state it just waited for",
+    "9:T6 re-reads a state it just waited for",
+    "11:T6 re-reads a state it just waited for",
+    "31:T6 re-reads a state it just waited for",
+  ]);
+});
+
 test("AST rules fire and their allowed counter-examples pass", () => {
   expect(
     checkTests("tests/mobile_browser/example.ts", fixture("rules")).map(
@@ -172,6 +198,8 @@ test("CLI warning/strict exits and real git diff regression deletion gate", asyn
     await git("init", "-q");
     await git("config", "user.name", "Test Checker");
     await git("config", "user.email", "checker@example.invalid");
+    const capsPath = "tests/checks/test_check_caps.json";
+    put(capsPath, "{}\n");
     put(
       "tests/backend/case.ts",
       '// Regression: #123 survives restart\ntest.each([1, 2])("restart", () => {});\n',
@@ -211,12 +239,78 @@ test("CLI warning/strict exits and real git diff regression deletion gate", asyn
     );
     put("tests/backend/case.ts", 'test("restart", () => {});\n');
     expect((await run("--diff", base, "--pr-body", "body.txt")).exitCode).toBe(
-      0,
+      1,
     );
     await git("rm", "-q", "-f", "tests/backend/case.ts");
     expect((await run("--diff", base, "--pr-body", "body.txt")).exitCode).toBe(
       1,
     );
+    const cast = "const deps = {} as unknown as TreeDeps;\n";
+    const castCaps = {
+      "T3 hand-made deps cast": { "tests/backend/http_tree.test.ts": 1 },
+    };
+    put(capsPath, JSON.stringify(castCaps));
+    put("tests/backend/http_tree.test.ts", cast);
+    await git("add", "tests/backend/http_tree.test.ts");
+    expect((await run("--strict")).exitCode).toBe(0);
+    put("tests/backend/http_tree.test.ts", cast + cast);
+    const over = await run("--strict");
+    expect(over.exitCode).toBe(1);
+    expect(over.stdout.toString()).toBe(
+      [
+        "tests/backend/http_tree.test.ts:1 T3 hand-made deps cast (cap 1 here)",
+        "tests/backend/http_tree.test.ts:2 T3 hand-made deps cast (cap 1 here)",
+        "Test warnings: 2",
+        "By rule: T3=2",
+        "By area: backend=2",
+        "",
+      ].join("\n"),
+    );
+    put("tests/backend/http_tree.test.ts", cast);
+    const browser = "tests/mobile_browser/server/agents.ts";
+    const sleepRule = "T6 sleep of a second or more";
+    const timeoutRule = "T6 explicit browser timeout";
+    const click = "await page.click({ timeout: 5_000 });\n";
+    const browserCaps = JSON.stringify({
+      ...castCaps,
+      [sleepRule]: { [browser]: 1 },
+      [timeoutRule]: {},
+    });
+    put(capsPath, browserCaps);
+    put(browser, "await Bun.sleep(1000);\n");
+    await git("add", browser);
+    expect((await run("--strict")).exitCode).toBe(0);
+    put(browser, `await Bun.sleep(999);\n${click}`);
+    const waits = await run("--strict");
+    expect(waits.exitCode).toBe(1);
+    expect(waits.stdout.toString()).toBe(
+      [
+        `${browser}:2 ${timeoutRule} (cap 0 here)`,
+        "Test warnings: 1",
+        "By rule: T6=1",
+        "By area: mobile_browser=1",
+        "",
+      ].join("\n"),
+    );
+    expect(readFileSync(join(cwd, capsPath), "utf8")).toBe(browserCaps);
+    put(browser, "await Bun.sleep(999);\n");
+    expect((await run("--strict")).exitCode).toBe(0);
+    const shrunk = { ...castCaps, [sleepRule]: {}, [timeoutRule]: {} };
+    expect(JSON.parse(readFileSync(join(cwd, capsPath), "utf8"))).toEqual(
+      shrunk,
+    );
+    put(
+      capsPath,
+      JSON.stringify({ ...shrunk, [timeoutRule]: { [browser]: 2 } }),
+    );
+    put(browser, click.repeat(2));
+    expect((await run("--strict")).exitCode).toBe(0);
+    put(browser, click);
+    expect((await run("--strict")).exitCode).toBe(0);
+    expect(JSON.parse(readFileSync(join(cwd, capsPath), "utf8"))).toEqual({
+      ...shrunk,
+      [timeoutRule]: { [browser]: 1 },
+    });
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
